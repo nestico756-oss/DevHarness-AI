@@ -318,7 +318,6 @@ class GithubViewModel(application: Application) : AndroidViewModel(application) 
                 }
             }
         }
-    }
 
     private fun request(
         path: String,
