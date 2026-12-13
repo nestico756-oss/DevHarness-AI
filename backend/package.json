@@ -1,0 +1,25 @@
+{
+  "name": "@devharness/backend",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22.14.0"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "dev": "npm run build && node --env-file-if-exists=.env dist/server.js",
+    "start": "node --env-file-if-exists=.env dist/server.js",
+    "test": "npm run build && node --test dist/tests/*.test.js"
+  },
+  "dependencies": {
+    "pg": "8.16.3",
+    "ws": "8.18.3"
+  },
+  "devDependencies": {
+    "@types/node": "22.19.1",
+    "@types/pg": "8.15.5",
+    "@types/ws": "8.18.1",
+    "typescript": "5.9.3"
+  }
+}
