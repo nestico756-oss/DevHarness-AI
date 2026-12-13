@@ -1,8 +1,9 @@
 name: Backend checks
 
 on:
+  workflow_dispatch:
   push:
-    branches: [main]
+    branches: [main, phase-2-github]
     paths:
       - "backend/**"
       - ".github/workflows/backend.yml"
