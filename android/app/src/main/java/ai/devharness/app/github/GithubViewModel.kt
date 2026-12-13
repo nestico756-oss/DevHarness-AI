@@ -238,41 +238,42 @@ class GithubViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun refreshGit(projectId: String) {
-            val token = GithubSessionStore.session.value?.token ?: return
-            viewModelScope.launch {
-                try {
-                    val branchesResult = withContext(Dispatchers.IO) {
-                        httpClient.get("/api/v1/projects/$projectId/git/branches", token)
-                    }
-                    _branches.value = GithubApiParser.parseBranches(branchesResult).second
+        val token = GithubSessionStore.session.value?.token ?: return
+        viewModelScope.launch {
+            try {
+                val branchesResult = withContext(Dispatchers.IO) {
+                    httpClient.get("/api/v1/projects/$projectId/git/branches", token)
+                }
+                _branches.value = GithubApiParser.parseBranches(branchesResult).second
 
-                    val commitsResult = withContext(Dispatchers.IO) {
-                        httpClient.get("/api/v1/projects/$projectId/git/commits?limit=30", token)
-                    }
-                    _commits.value = GithubApiParser.parseCommits(commitsResult)
-                } catch (exception: Exception) {
-                    _error.value = describeError(exception)
+                val commitsResult = withContext(Dispatchers.IO) {
+                    httpClient.get("/api/v1/projects/$projectId/git/commits?limit=30", token)
+                }
+                _commits.value = GithubApiParser.parseCommits(commitsResult)
+            } catch (exception: Exception) {
+                _error.value = describeError(exception)
             }
         }
+    }
 
     fun loadDiff(projectId: String, base: String, head: String) {
-            val token = GithubSessionStore.session.value?.token ?: return
-            viewModelScope.launch {
-                try {
-                    val encodedBase = URLEncoder.encode(base, Charsets.UTF_8.name())
-                    val encodedHead = URLEncoder.encode(head, Charsets.UTF_8.name())
-                    val result = withContext(Dispatchers.IO) {
-                        httpClient.get(
-                            "/api/v1/projects/$projectId/git/diff?base=$encodedBase&head=$encodedHead",
-                            token,
-                        )
-                    }
-                    _diff.value = GithubApiParser.parseDiff(result)
-                } catch (exception: Exception) {
-                    _error.value = describeError(exception)
+        val token = GithubSessionStore.session.value?.token ?: return
+        viewModelScope.launch {
+            try {
+                val encodedBase = URLEncoder.encode(base, Charsets.UTF_8.name())
+                val encodedHead = URLEncoder.encode(head, Charsets.UTF_8.name())
+                val result = withContext(Dispatchers.IO) {
+                    httpClient.get(
+                        "/api/v1/projects/$projectId/git/diff?base=$encodedBase&head=$encodedHead",
+                        token,
+                    )
                 }
+                _diff.value = GithubApiParser.parseDiff(result)
+            } catch (exception: Exception) {
+                _error.value = describeError(exception)
             }
         }
+    }
 
     private fun describeError(exception: Exception): String {
         if (exception is BackendHttpException) {
