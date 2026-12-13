@@ -1,7 +1,7 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { spawn } from "node:child_process";
-import { mkdir, readdir, readFile, realpath, stat } from "node:fs/promises";
+import { mkdir, readdir, readFile, realpath, rm, stat } from "node:fs/promises";
 import path from "node:path";
 import { WebSocketServer } from "ws";
 import { loadConfig, type ServerConfig } from "./config.js";
@@ -17,9 +17,17 @@ export interface BackendServer {
   loadProjects: () => Promise<void>;
 }
 
+export interface BackendDependencies {
+  fetch?: typeof globalThis.fetch;
+  runGitCommand?: typeof runCommand;
+}
+
 interface AuthSession {
   accessToken: string;
   login: string;
+  expiresAt: number;
+  refreshToken?: string;
+  refreshTokenExpiresAt?: number;
 }
 
 interface ProjectRecord {
@@ -29,6 +37,7 @@ interface ProjectRecord {
   cloneUrl: string;
   defaultBranch: string;
   private: boolean;
+  accountLogin: string;
   localPath: string;
   syncStatus: "cloning" | "ready" | "error";
   createdAt: string;
@@ -39,6 +48,17 @@ interface PendingAuthorization {
   createdAt: number;
   redirectUri: string;
   state: string;
+  codeChallenge: string;
+}
+
+interface PendingSessionExchange {
+  accessToken: string;
+  login: string;
+  codeChallenge: string;
+  codeExpiresAt: number;
+  expiresAt: number;
+  refreshToken?: string;
+  refreshTokenExpiresAt?: number;
 }
 
 function sendJson(response: ServerResponse, statusCode: number, body: object): void {
@@ -82,7 +102,12 @@ function bearerToken(request: IncomingMessage): string | undefined {
 function runCommand(
   command: string,
   args: string[],
-  options: { cwd?: string; env?: NodeJS.ProcessEnv; timeoutMs?: number } = {},
+  options: {
+    cwd?: string;
+    env?: NodeJS.ProcessEnv;
+    timeoutMs?: number;
+    maxOutputBytes?: number;
+  } = {},
 ): Promise<{ stdout: string; stderr: string }> {
   return new Promise((resolve, reject) => {
     const child = spawn(command, args, {
@@ -93,10 +118,24 @@ function runCommand(
     });
     const stdout: Buffer[] = [];
     const stderr: Buffer[] = [];
-    child.stdout.on("data", (chunk: Buffer) => stdout.push(chunk));
+    let outputSize = 0;
+    let outputExceeded = false;
+    child.stdout.on("data", (chunk: Buffer) => {
+      outputSize += chunk.length;
+      if (options.maxOutputBytes !== undefined && outputSize > options.maxOutputBytes) {
+        outputExceeded = true;
+        child.kill("SIGKILL");
+        return;
+      }
+      stdout.push(chunk);
+    });
     child.stderr.on("data", (chunk: Buffer) => stderr.push(chunk));
     child.on("error", reject);
     child.on("close", (code) => {
+      if (outputExceeded) {
+        reject(new Error("command_output_too_large"));
+        return;
+      }
       if (code === 0) {
         resolve({ stdout: Buffer.concat(stdout).toString("utf8"), stderr: Buffer.concat(stderr).toString("utf8") });
       } else {
@@ -106,8 +145,13 @@ function runCommand(
   });
 }
 
-function safeProjectId(owner: string, repository: string): string {
+function safeProjectId(): string {
   return randomBytes(8).toString("hex");
+}
+
+function toProjectSummary(project: ProjectRecord): Omit<ProjectRecord, "localPath" | "cloneUrl" | "accountLogin"> {
+  const { localPath: _localPath, cloneUrl: _cloneUrl, accountLogin: _accountLogin, ...summary } = project;
+  return summary;
 }
 
 function decodeRedirectUri(value: string | null): string {
@@ -125,10 +169,14 @@ function assertSafeRelativePath(relativePath: string): void {
   }
 }
 
-async function assertWithinProject(projectPath: string, relativePath: string): Promise<string> {
+async function assertWithinProject(
+  projectPath: string,
+  relativePath: string,
+  workspaceRoot: string,
+): Promise<string> {
   assertSafeRelativePath(relativePath);
-  const absolute = path.resolve(projectPath, relativePath);
-  const rootReal = await realpath(projectPath);
+  const rootReal = await assertManagedProjectPath(projectPath, workspaceRoot);
+  const absolute = path.resolve(rootReal, relativePath);
   const targetReal = await realpath(absolute);
   if (targetReal !== rootReal && !targetReal.startsWith(`${rootReal}${path.sep}`)) {
     throw new Error("path_outside_workspace");
@@ -136,16 +184,18 @@ async function assertWithinProject(projectPath: string, relativePath: string): P
   return targetReal;
 }
 
-async function githubRequest(accessToken: string, githubPath: string, init: RequestInit = {}): Promise<Response> {
-  return fetch(`https://api.github.com${githubPath}`, {
-    ...init,
-    headers: {
-      accept: "application/vnd.github+json",
-      authorization: `Bearer ${accessToken}`,
-      "x-github-api-version": "2022-11-28",
-      ...init.headers,
-    },
-  });
+async function assertManagedProjectPath(projectPath: string, workspaceRoot: string): Promise<string> {
+  const resolved = path.resolve(projectPath);
+  const resolvedWorkspace = path.resolve(workspaceRoot);
+  if (path.dirname(resolved) !== resolvedWorkspace) {
+    throw new Error("path_outside_workspace");
+  }
+  const workspaceReal = await realpath(resolvedWorkspace);
+  const projectReal = await realpath(resolved);
+  if (!projectReal.startsWith(`${workspaceReal}${path.sep}`)) {
+    throw new Error("path_outside_workspace");
+  }
+  return projectReal;
 }
 
 async function readGitHubError(response: Response): Promise<object> {
@@ -157,23 +207,74 @@ async function readGitHubError(response: Response): Promise<object> {
   } catch {
     body = {};
   }
+  const rateLimited = response.status === 429
+    || (response.status === 403 && (remaining === "0" || /rate limit/i.test(body.message ?? "")));
   return {
-    error: response.status === 403 && remaining === "0" ? "rate_limited" : "github_api_error",
+    error: rateLimited ? "rate_limited" : "github_api_error",
     status: response.status,
     message: body.message ?? "GitHub API request failed",
     ...(reset ? { reset } : {}),
   };
 }
 
-export function createBackendServer(database: Queryable, configOverride?: Partial<ServerConfig>): BackendServer {
+export function createBackendServer(
+  database: Queryable,
+  configOverride?: Partial<ServerConfig>,
+  dependencies: BackendDependencies = {},
+): BackendServer {
   const config = { ...loadConfig(), ...configOverride };
+  const fetchRequest = dependencies.fetch ?? globalThis.fetch;
+  const runGitCommand = dependencies.runGitCommand ?? runCommand;
   const sessions = new Map<string, AuthSession>();
   const pendingAuthorizations = new Map<string, PendingAuthorization>();
+  const pendingSessionExchanges = new Map<string, PendingSessionExchange>();
   const projects = new Map<string, ProjectRecord>();
   const projectRoots = path.resolve(config.workspaceRoot);
 
-  const getSession = (request: IncomingMessage): AuthSession | undefined =>
-    sessions.get(bearerToken(request) ?? "");
+  const getSession = async (request: IncomingMessage): Promise<AuthSession | undefined> => {
+    const token = bearerToken(request);
+    if (!token) return undefined;
+    const session = sessions.get(token);
+    if (!session) return undefined;
+    if (session.expiresAt <= Date.now() + 60_000 && session.refreshToken) {
+      if (!session.refreshTokenExpiresAt || session.refreshTokenExpiresAt > Date.now()) {
+        const refreshed = await fetchRequest(config.githubTokenUrl, {
+          method: "POST",
+          headers: { accept: "application/json", "content-type": "application/json" },
+          body: JSON.stringify({
+            client_id: config.githubClientId,
+            client_secret: config.githubClientSecret,
+            grant_type: "refresh_token",
+            refresh_token: session.refreshToken,
+          }),
+        });
+        if (refreshed.ok) {
+          const data = await refreshed.json() as {
+            access_token?: string;
+            expires_in?: number;
+            refresh_token?: string;
+            refresh_token_expires_in?: number;
+          };
+          if (data.access_token) {
+            session.accessToken = data.access_token;
+            session.expiresAt = Date.now() + (data.expires_in ?? 0) * 1000;
+            session.refreshToken = data.refresh_token ?? session.refreshToken;
+            session.refreshTokenExpiresAt = data.refresh_token_expires_in
+              ? Date.now() + data.refresh_token_expires_in * 1000
+              : session.refreshTokenExpiresAt;
+            return session;
+          }
+        }
+      }
+      sessions.delete(token);
+      return undefined;
+    }
+    if (session.expiresAt <= Date.now()) {
+      sessions.delete(token);
+      return undefined;
+    }
+    return session;
+  };
 
   const httpServer = createServer(async (request, response) => {
     try {
@@ -196,16 +297,47 @@ export function createBackendServer(database: Queryable, configOverride?: Partia
       }
 
       if (request.method === "GET" && pathname === "/api/v1/auth/github/start") {
-        if (!config.githubClientId) {
+        if (!config.githubClientId || !config.githubClientSecret || !config.githubOAuthRedirectUri) {
           sendJson(response, 503, {
             error: "github_not_configured",
-            message: "GITHUB_CLIENT_ID and GITHUB_CLIENT_SECRET must be configured",
+            message: "GitHub App client credentials and an HTTPS OAuth callback must be configured",
           });
           return;
         }
+        let callback: URL;
+        try {
+          callback = new URL(config.githubOAuthRedirectUri);
+        } catch {
+          sendJson(response, 503, { error: "github_callback_misconfigured" });
+          return;
+        }
+        const isLocalCallback = callback.hostname === "localhost" || callback.hostname === "127.0.0.1";
+        if (callback.protocol !== "https:" && !(isLocalCallback && callback.protocol === "http:")) {
+          sendJson(response, 503, { error: "github_callback_must_use_https" });
+          return;
+        }
         const redirectUri = decodeRedirectUri(url.searchParams.get("redirect_uri"));
-        if (redirectUri !== "devharness://oauth/callback") {
+        const codeChallenge = url.searchParams.get("code_challenge") ?? "";
+        if (
+          redirectUri !== "devharness://oauth/callback"
+          || !/^[A-Za-z0-9_-]{43}$/.test(codeChallenge)
+          || url.searchParams.get("code_challenge_method") !== "S256"
+        ) {
           sendJson(response, 400, { error: "invalid_redirect_uri" });
+          return;
+        }
+        const now = Date.now();
+        for (const [pendingState, pending] of pendingAuthorizations) {
+          if (now - pending.createdAt > 10 * 60 * 1000) pendingAuthorizations.delete(pendingState);
+        }
+        for (const [exchangeCode, exchange] of pendingSessionExchanges) {
+          if (exchange.codeExpiresAt <= now) pendingSessionExchanges.delete(exchangeCode);
+        }
+        for (const [sessionToken, session] of sessions) {
+          if (session.expiresAt <= now) sessions.delete(sessionToken);
+        }
+        if (pendingAuthorizations.size >= 1000 || pendingSessionExchanges.size >= 1000) {
+          sendJson(response, 429, { error: "authorization_capacity_reached" });
           return;
         }
         const state = randomBytes(32).toString("base64url");
@@ -213,14 +345,17 @@ export function createBackendServer(database: Queryable, configOverride?: Partia
           createdAt: Date.now(),
           redirectUri,
           state,
+          codeChallenge,
         });
-        const callback = config.githubOAuthRedirectUri ?? "http://127.0.0.1:3000/api/v1/auth/github/callback";
         const authorize = new URL(config.githubAuthorizeUrl);
         authorize.searchParams.set("client_id", config.githubClientId);
-        authorize.searchParams.set("redirect_uri", callback);
+        authorize.searchParams.set("redirect_uri", callback.toString());
         authorize.searchParams.set("state", state);
-        authorize.searchParams.set("scope", "read:user repo");
-        response.writeHead(302, { location: authorize.toString(), "cache-control": "no-store" });
+        response.writeHead(302, {
+          location: authorize.toString(),
+          "cache-control": "no-store",
+          "referrer-policy": "no-referrer",
+        });
         response.end();
         return;
       }
@@ -230,7 +365,21 @@ export function createBackendServer(database: Queryable, configOverride?: Partia
         const code = url.searchParams.get("code");
         const oauthError = url.searchParams.get("error");
         if (oauthError) {
-          sendJson(response, 400, { error: "authorization_denied", message: url.searchParams.get("error_description") ?? oauthError });
+          const pending = state ? pendingAuthorizations.get(state) : undefined;
+          if (!pending || pending.state !== state) {
+            sendJson(response, 400, { error: "invalid_state" });
+            return;
+          }
+          pendingAuthorizations.delete(state!);
+          const redirect = new URL(pending.redirectUri);
+          redirect.searchParams.set("error", "authorization_denied");
+          redirect.searchParams.set("state", state!);
+          response.writeHead(302, {
+            location: redirect.toString(),
+            "cache-control": "no-store",
+            "referrer-policy": "no-referrer",
+          });
+          response.end();
           return;
         }
         const pending = state ? pendingAuthorizations.get(state) : undefined;
@@ -247,7 +396,7 @@ export function createBackendServer(database: Queryable, configOverride?: Partia
           sendJson(response, 400, { error: "invalid_authorization", message: "Missing code or GitHub credentials" });
           return;
         }
-        const tokenResponse = await fetch(config.githubTokenUrl, {
+        const tokenResponse = await fetchRequest(config.githubTokenUrl, {
           method: "POST",
           headers: { accept: "application/json", "content-type": "application/json" },
           body: JSON.stringify({
@@ -261,7 +410,14 @@ export function createBackendServer(database: Queryable, configOverride?: Partia
           sendJson(response, 502, { error: "token_exchange_failed" });
           return;
         }
-        const tokenData = await tokenResponse.json() as { access_token?: string; error?: string; error_description?: string };
+        const tokenData = await tokenResponse.json() as {
+          access_token?: string;
+          expires_in?: number;
+          refresh_token?: string;
+          refresh_token_expires_in?: number;
+          error?: string;
+          error_description?: string;
+        };
         if (!tokenData.access_token) {
           sendJson(response, 400, {
             error: tokenData.error ?? "token_exchange_failed",
@@ -269,19 +425,77 @@ export function createBackendServer(database: Queryable, configOverride?: Partia
           });
           return;
         }
-        const profileResponse = await githubRequest(tokenData.access_token, "/user");
+        const profileResponse = await fetchRequest("https://api.github.com/user", {
+          headers: {
+            accept: "application/vnd.github+json",
+            authorization: `Bearer ${tokenData.access_token}`,
+            "x-github-api-version": "2022-11-28",
+          },
+        });
         if (!profileResponse.ok) {
           sendJson(response, profileResponse.status, await readGitHubError(profileResponse));
           return;
         }
         const profile = await profileResponse.json() as { login: string };
-        const sessionToken = randomBytes(32).toString("base64url");
-        sessions.set(sessionToken, { accessToken: tokenData.access_token, login: profile.login });
+        const exchangeCode = randomBytes(32).toString("base64url");
+        pendingSessionExchanges.set(exchangeCode, {
+          accessToken: tokenData.access_token,
+          login: profile.login,
+          codeChallenge: pending.codeChallenge,
+          codeExpiresAt: Date.now() + 5 * 60 * 1000,
+          expiresAt: Date.now() + (tokenData.expires_in ? tokenData.expires_in * 1000 : 8 * 60 * 60 * 1000),
+          refreshToken: tokenData.refresh_token,
+          refreshTokenExpiresAt: tokenData.refresh_token_expires_in
+            ? Date.now() + tokenData.refresh_token_expires_in * 1000
+            : undefined,
+        });
         const redirect = new URL(pending.redirectUri);
-        redirect.searchParams.set("session", sessionToken);
-        redirect.searchParams.set("login", profile.login);
-        response.writeHead(302, { location: redirect.toString(), "cache-control": "no-store" });
+        redirect.searchParams.set("code", exchangeCode);
+        redirect.searchParams.set("state", state);
+        response.writeHead(302, {
+          location: redirect.toString(),
+          "cache-control": "no-store",
+          "referrer-policy": "no-referrer",
+        });
         response.end();
+        return;
+      }
+
+      if (request.method === "POST" && pathname === "/api/v1/auth/github/exchange") {
+        const body = await readBody(request);
+        const code = typeof body.code === "string" ? body.code : "";
+        const verifier = typeof body.codeVerifier === "string" ? body.codeVerifier : "";
+        const exchange = pendingSessionExchanges.get(code);
+        if (!exchange || exchange.codeExpiresAt <= Date.now()) {
+          pendingSessionExchanges.delete(code);
+          sendJson(response, 400, { error: "invalid_or_expired_code" });
+          return;
+        }
+        pendingSessionExchanges.delete(code);
+        if (!/^[A-Za-z0-9._~-]{43,128}$/.test(verifier)) {
+          sendJson(response, 400, { error: "invalid_code_verifier" });
+          return;
+        }
+        const actualChallenge = createHash("sha256").update(verifier).digest("base64url");
+        const expected = Buffer.from(exchange.codeChallenge);
+        const actual = Buffer.from(actualChallenge);
+        if (expected.length !== actual.length || !timingSafeEqual(expected, actual)) {
+          sendJson(response, 400, { error: "invalid_code_verifier" });
+          return;
+        }
+        const sessionToken = randomBytes(32).toString("base64url");
+        sessions.set(sessionToken, {
+          accessToken: exchange.accessToken,
+          login: exchange.login,
+          expiresAt: exchange.expiresAt,
+          refreshToken: exchange.refreshToken,
+          refreshTokenExpiresAt: exchange.refreshTokenExpiresAt,
+        });
+        sendJson(response, 200, {
+          sessionToken,
+          login: exchange.login,
+          expiresAt: new Date(exchange.expiresAt).toISOString(),
+        });
         return;
       }
 
@@ -294,7 +508,9 @@ export function createBackendServer(database: Queryable, configOverride?: Partia
         const session = sessions.get(sessionToken);
         sessions.delete(sessionToken);
         if (session && config.githubClientId && config.githubClientSecret) {
-          await fetch(`https://api.github.com/applications/${encodeURIComponent(config.githubClientId)}/token`, {
+          const revocationResponse = await fetchRequest(
+            `https://api.github.com/applications/${encodeURIComponent(config.githubClientId)}/token`,
+            {
             method: "DELETE",
             headers: {
               accept: "application/vnd.github+json",
@@ -303,13 +519,18 @@ export function createBackendServer(database: Queryable, configOverride?: Partia
               "content-type": "application/json",
             },
             body: JSON.stringify({ access_token: session.accessToken }),
-          }).catch(() => undefined);
+            },
+          );
+          if (!revocationResponse.ok) {
+            sendJson(response, 502, { error: "github_revocation_failed" });
+            return;
+          }
         }
         sendJson(response, 200, { status: "disconnected" });
         return;
       }
 
-      const session = getSession(request);
+      const session = await getSession(request);
 
       if (pathname.startsWith("/api/v1/github/") || pathname.startsWith("/api/v1/projects")) {
         if (!session) {
@@ -319,7 +540,13 @@ export function createBackendServer(database: Queryable, configOverride?: Partia
       }
 
       if (request.method === "GET" && pathname === "/api/v1/github/account") {
-        const accountResponse = await githubRequest(session!.accessToken, "/user");
+        const accountResponse = await fetchRequest("https://api.github.com/user", {
+          headers: {
+            accept: "application/vnd.github+json",
+            authorization: `Bearer ${session!.accessToken}`,
+            "x-github-api-version": "2022-11-28",
+          },
+        });
         if (!accountResponse.ok) {
           sendJson(response, accountResponse.status, await readGitHubError(accountResponse));
           return;
@@ -335,11 +562,21 @@ export function createBackendServer(database: Queryable, configOverride?: Partia
       }
 
       if (request.method === "GET" && pathname === "/api/v1/github/repos") {
-        const page = url.searchParams.get("page") ?? "1";
-        const perPage = url.searchParams.get("per_page") ?? "30";
-        const responseGitHub = await githubRequest(
-          session!.accessToken,
-          `/user/repos?affiliation=owner,collaborator,organization_member&sort=updated&direction=desc&page=${encodeURIComponent(page)}&per_page=${encodeURIComponent(perPage)}`,
+        const page = Number(url.searchParams.get("page") ?? "1");
+        const perPage = Number(url.searchParams.get("per_page") ?? "30");
+        if (!Number.isInteger(page) || page < 1 || !Number.isInteger(perPage) || perPage < 1 || perPage > 100) {
+          sendJson(response, 400, { error: "invalid_pagination" });
+          return;
+        }
+        const responseGitHub = await fetchRequest(
+          `https://api.github.com/user/repos?affiliation=owner,collaborator,organization_member&sort=updated&direction=desc&page=${page}&per_page=${perPage}`,
+          {
+            headers: {
+              accept: "application/vnd.github+json",
+              authorization: `Bearer ${session!.accessToken}`,
+              "x-github-api-version": "2022-11-28",
+            },
+          },
         );
         if (!responseGitHub.ok) {
           sendJson(response, responseGitHub.status, await readGitHubError(responseGitHub));
@@ -360,7 +597,9 @@ export function createBackendServer(database: Queryable, configOverride?: Partia
       }
 
       if (request.method === "GET" && pathname === "/api/v1/projects") {
-        sendJson(response, 200, Array.from(projects.values()));
+        sendJson(response, 200, Array.from(projects.values())
+          .filter((project) => project.accountLogin === session!.login)
+          .map(toProjectSummary));
         return;
       }
 
@@ -368,18 +607,50 @@ export function createBackendServer(database: Queryable, configOverride?: Partia
         const body = await readBody(request);
         const owner = typeof body.owner === "string" ? body.owner : "";
         const repository = typeof body.repository === "string" ? body.repository : "";
-        const cloneUrl = typeof body.cloneUrl === "string" ? body.cloneUrl : "";
-        const defaultBranch = typeof body.defaultBranch === "string" ? body.defaultBranch : "main";
-        if (!owner || !repository || !cloneUrl || !/^https:\/\/github\.com\/[^/]+\/[^/]+(?:\.git)?$/i.test(cloneUrl)) {
+        if (!/^[A-Za-z0-9_.-]+$/.test(owner) || !/^[A-Za-z0-9_.-]+$/.test(repository)) {
           sendJson(response, 400, { error: "invalid_project" });
           return;
         }
-        const existing = Array.from(projects.values()).find((project) => project.owner === owner && project.repository === repository);
-        if (existing) {
-          sendJson(response, 200, existing);
+        const repositoryResponse = await fetchRequest(
+          `https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repository)}`,
+          {
+            headers: {
+              accept: "application/vnd.github+json",
+              authorization: `Bearer ${session!.accessToken}`,
+              "x-github-api-version": "2022-11-28",
+            },
+          },
+        );
+        if (!repositoryResponse.ok) {
+          sendJson(response, repositoryResponse.status, await readGitHubError(repositoryResponse));
           return;
         }
-        const id = safeProjectId(owner, repository);
+        const repositoryData = await repositoryResponse.json() as {
+          name: string;
+          owner: { login: string };
+          clone_url: string;
+          default_branch: string;
+          private: boolean;
+        };
+        const cloneUrl = repositoryData.clone_url;
+        const defaultBranch = repositoryData.default_branch;
+        if (
+          repositoryData.owner.login.toLowerCase() !== owner.toLowerCase()
+          || repositoryData.name.toLowerCase() !== repository.toLowerCase()
+          || !/^https:\/\/github\.com\/[^/]+\/[^/]+\.git$/i.test(cloneUrl)
+        ) {
+          sendJson(response, 400, { error: "invalid_github_repository" });
+          return;
+        }
+        const existing = Array.from(projects.values()).find((project) =>
+          project.accountLogin === session!.login
+          && project.owner.toLowerCase() === owner.toLowerCase()
+          && project.repository.toLowerCase() === repository.toLowerCase());
+        if (existing) {
+          sendJson(response, 200, toProjectSummary(existing));
+          return;
+        }
+        const id = safeProjectId();
         const localPath = path.join(projectRoots, id);
         const record: ProjectRecord = {
           id,
@@ -387,7 +658,8 @@ export function createBackendServer(database: Queryable, configOverride?: Partia
           repository,
           cloneUrl,
           defaultBranch,
-          private: body.private === true,
+          private: repositoryData.private,
+          accountLogin: session!.login,
           localPath,
           syncStatus: "cloning",
           createdAt: new Date().toISOString(),
@@ -400,23 +672,28 @@ export function createBackendServer(database: Queryable, configOverride?: Partia
           gitEnv.GIT_CONFIG_COUNT = "1";
           gitEnv.GIT_CONFIG_KEY_0 = "http.extraheader";
           gitEnv.GIT_CONFIG_VALUE_0 = `AUTHORIZATION: bearer ${session!.accessToken}`;
-          await runCommand("git", gitArgs, { env: gitEnv, timeoutMs: 120_000 });
+          await runGitCommand("git", gitArgs, { env: gitEnv, timeoutMs: 120_000 });
           record.syncStatus = "ready";
           projects.set(id, { ...record });
           try {
             await database.query(
-              "INSERT INTO devharness_projects (id, owner, repository, clone_url, default_branch, private, local_path, sync_status) VALUES ($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT (owner, repository) DO UPDATE SET clone_url=EXCLUDED.clone_url, default_branch=EXCLUDED.default_branch, private=EXCLUDED.private, local_path=EXCLUDED.local_path, sync_status=EXCLUDED.sync_status, updated_at=CURRENT_TIMESTAMP",
-              [id, owner, repository, cloneUrl, defaultBranch, record.private ? 1 : 0, localPath, "ready"],
+              "INSERT INTO devharness_projects (id, account_login, owner, repository, clone_url, default_branch, private, local_path, sync_status) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) ON CONFLICT (account_login, owner, repository) DO UPDATE SET clone_url=EXCLUDED.clone_url, default_branch=EXCLUDED.default_branch, private=EXCLUDED.private, local_path=EXCLUDED.local_path, sync_status=EXCLUDED.sync_status, updated_at=CURRENT_TIMESTAMP",
+              [id, session!.login, repositoryData.owner.login, repositoryData.name, cloneUrl, defaultBranch, record.private ? 1 : 0, localPath, "ready"],
             );
-          } catch {
-            // The project remains usable if PostgreSQL is temporarily unavailable.
+          } catch (error) {
+            projects.delete(id);
+            await rm(localPath, { recursive: true, force: true });
+            sendJson(response, 503, { error: "project_persistence_failed" });
+            return;
           }
-          sendJson(response, 201, record);
+          sendJson(response, 201, toProjectSummary(record));
         } catch (error) {
-          record.syncStatus = "error";
-          record.error = error instanceof Error ? error.message : "clone_failed";
-          projects.set(id, { ...record });
-          sendJson(response, 502, { error: "clone_failed", message: record.error });
+          projects.delete(id);
+          await rm(localPath, { recursive: true, force: true });
+          sendJson(response, 502, {
+            error: "clone_failed",
+            message: error instanceof Error ? error.message : "Git clone failed",
+          });
         }
         return;
       }
@@ -424,7 +701,7 @@ export function createBackendServer(database: Queryable, configOverride?: Partia
       const projectMatch = pathname.match(/^\/api\/v1\/projects\/([^/]+)(\/.*)?$/);
       if (projectMatch) {
         const project = projects.get(projectMatch[1]);
-        if (!project) {
+        if (!project || project.accountLogin !== session!.login) {
           sendJson(response, 404, { error: "project_not_found" });
           return;
         }
@@ -434,16 +711,18 @@ export function createBackendServer(database: Queryable, configOverride?: Partia
           const relative = url.searchParams.get("path") ?? ".";
           try {
             if (relative !== ".") assertSafeRelativePath(relative);
-            const absolute = relative === "." ? await realpath(project.localPath) : await assertWithinProject(project.localPath, relative);
+            const absolute = relative === "."
+              ? await assertManagedProjectPath(project.localPath, projectRoots)
+              : await assertWithinProject(project.localPath, relative, projectRoots);
             const entries = await readdir(absolute, { withFileTypes: true });
             const result = await Promise.all(entries.slice(0, 500).map(async (entry) => {
               const entryPath = path.join(absolute, entry.name);
-              const info = await stat(entryPath);
+              const info = entry.isSymbolicLink() ? undefined : await stat(entryPath);
               return {
                 name: entry.name,
                 path: relative === "." ? entry.name : path.posix.join(relative, entry.name),
                 type: entry.isDirectory() ? "directory" : entry.isSymbolicLink() ? "symlink" : "file",
-                size: info.size,
+                size: info?.size ?? 0,
               };
             }));
             sendJson(response, 200, result);
@@ -457,7 +736,7 @@ export function createBackendServer(database: Queryable, configOverride?: Partia
           const relative = url.searchParams.get("path") ?? "";
           try {
             assertSafeRelativePath(relative);
-            const absolute = await assertWithinProject(project.localPath, relative);
+            const absolute = await assertWithinProject(project.localPath, relative, projectRoots);
             const info = await stat(absolute);
             if (!info.isFile()) {
               sendJson(response, 400, { error: "not_a_file" });
@@ -486,8 +765,9 @@ export function createBackendServer(database: Queryable, configOverride?: Partia
 
         if (request.method === "GET" && suffix === "/git/branches") {
           try {
-            const result = await runCommand("git", ["branch", "--show-current"], { cwd: project.localPath });
-            const branches = await runCommand("git", ["for-each-ref", "--format=%(refname:short)", "refs/heads"], { cwd: project.localPath });
+            const cwd = await assertManagedProjectPath(project.localPath, projectRoots);
+            const result = await runGitCommand("git", ["branch", "--show-current"], { cwd });
+            const branches = await runGitCommand("git", ["for-each-ref", "--format=%(refname:short)", "refs/heads"], { cwd });
             sendJson(response, 200, {
               current: result.stdout.trim(),
               branches: branches.stdout.trim().split("\n").filter(Boolean),
@@ -506,7 +786,8 @@ export function createBackendServer(database: Queryable, configOverride?: Partia
             return;
           }
           try {
-            await runCommand("git", ["switch", "-c", name], { cwd: project.localPath });
+            const cwd = await assertManagedProjectPath(project.localPath, projectRoots);
+            await runGitCommand("git", ["switch", "-c", name], { cwd });
             sendJson(response, 201, { branch: name });
           } catch (error) {
             sendJson(response, 409, { error: "branch_create_failed", message: error instanceof Error ? error.message : "unknown" });
@@ -515,11 +796,17 @@ export function createBackendServer(database: Queryable, configOverride?: Partia
         }
 
         if (request.method === "GET" && suffix === "/git/commits") {
+          const limit = Number(url.searchParams.get("limit") ?? "30");
+          if (!Number.isInteger(limit) || limit < 1 || limit > 100) {
+            sendJson(response, 400, { error: "invalid_commit_limit" });
+            return;
+          }
           try {
-            const result = await runCommand(
+            const cwd = await assertManagedProjectPath(project.localPath, projectRoots);
+            const result = await runGitCommand(
               "git",
-              ["log", `-${url.searchParams.get("limit") ?? "30"}`, "--format=%H%x1f%an%x1f%ae%x1f%cI%x1f%s"],
-              { cwd: project.localPath },
+              ["log", `-${limit}`, "--format=%H%x1f%an%x1f%ae%x1f%cI%x1f%s"],
+              { cwd },
             );
             const commits = result.stdout.trim() ? result.stdout.trim().split("\n").map((line) => {
               const [sha, author, email, date, message] = line.split("\u001f");
@@ -540,17 +827,30 @@ export function createBackendServer(database: Queryable, configOverride?: Partia
             return;
           }
           try {
-            const result = await runCommand("git", ["diff", `${base}..${head}`], { cwd: project.localPath });
+            const cwd = await assertManagedProjectPath(project.localPath, projectRoots);
+            const result = await runGitCommand("git", ["diff", `${base}..${head}`], {
+              cwd,
+              maxOutputBytes: 1024 * 1024,
+            });
+            if (Buffer.byteLength(result.stdout) > 1024 * 1024) {
+              sendJson(response, 413, { error: "diff_too_large", maxBytes: 1024 * 1024 });
+              return;
+            }
             sendJson(response, 200, { base, head, diff: result.stdout });
           } catch (error) {
-            sendJson(response, 500, { error: "git_error", message: error instanceof Error ? error.message : "unknown" });
+            if (error instanceof Error && error.message === "command_output_too_large") {
+              sendJson(response, 413, { error: "diff_too_large", maxBytes: 1024 * 1024 });
+            } else {
+              sendJson(response, 500, { error: "git_error", message: error instanceof Error ? error.message : "unknown" });
+            }
           }
           return;
         }
 
         if (request.method === "GET" && suffix === "/git/status") {
           try {
-            const result = await runCommand("git", ["status", "--porcelain=v1", "--branch"], { cwd: project.localPath });
+            const cwd = await assertManagedProjectPath(project.localPath, projectRoots);
+            const result = await runGitCommand("git", ["status", "--porcelain=v1", "--branch"], { cwd });
             sendJson(response, 200, { status: result.stdout });
           } catch (error) {
             sendJson(response, 500, { error: "git_error", message: error instanceof Error ? error.message : "unknown" });
@@ -588,7 +888,7 @@ export function createBackendServer(database: Queryable, configOverride?: Partia
     httpServer,
     loadProjects: async () => {
       const result = await database.query(
-        "SELECT id, owner, repository, clone_url, default_branch, private, local_path, sync_status, created_at FROM devharness_projects",
+        "SELECT id, account_login, owner, repository, clone_url, default_branch, private, local_path, sync_status, created_at FROM devharness_projects",
       );
       for (const row of result.rows) {
         projects.set(String(row.id), {
@@ -598,6 +898,7 @@ export function createBackendServer(database: Queryable, configOverride?: Partia
           cloneUrl: String(row.clone_url),
           defaultBranch: String(row.default_branch),
           private: Number(row.private) === 1,
+          accountLogin: String(row.account_login),
           localPath: String(row.local_path),
           syncStatus: row.sync_status === "ready" ? "ready" : row.sync_status === "cloning" ? "cloning" : "error",
           createdAt: row.created_at ? String(row.created_at) : new Date().toISOString(),

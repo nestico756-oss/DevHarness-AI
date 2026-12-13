@@ -4,7 +4,6 @@
         android:allowBackup="false"
         android:label="DevHarness AI"
         android:supportsRtl="true"
-        android:usesCleartextTraffic="true"
         android:theme="@android:style/Theme.Material.Light.NoActionBar">
         <activity
             android:name=".MainActivity"

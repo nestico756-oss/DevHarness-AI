@@ -128,6 +128,7 @@ fun DevHarnessNavigation(
                                 destination = destination,
                                 contentPadding = contentPadding,
                                 githubViewModel = githubViewModel,
+                                onOpenFiles = { navController.navigate(AppDestination.FILES.route) },
                             )
                         }
                     }

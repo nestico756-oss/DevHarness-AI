@@ -1,5 +1,8 @@
 package ai.devharness.app.github
 
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
+
 data class GithubAccount(
     val login: String,
     val name: String?,
@@ -37,3 +40,35 @@ data class GitCommit(
     val date: String,
     val message: String,
 )
+
+data class GithubSession(
+    val token: String,
+    val login: String,
+)
+
+object GithubSessionStore {
+    private val _session = MutableStateFlow<GithubSession?>(null)
+    val session = _session.asStateFlow()
+    private val _error = MutableStateFlow<String?>(null)
+    val error = _error.asStateFlow()
+    @Volatile
+    var pendingCodeVerifier: String? = null
+
+    fun setSession(session: GithubSession?) {
+        _session.value = session
+    }
+
+    fun clearPendingCodeVerifier() {
+        pendingCodeVerifier = null
+    }
+
+    fun setError(error: String?) {
+        _error.value = error
+    }
+
+    fun takePendingCodeVerifier(): String? {
+        val verifier = pendingCodeVerifier
+        pendingCodeVerifier = null
+        return verifier
+    }
+}

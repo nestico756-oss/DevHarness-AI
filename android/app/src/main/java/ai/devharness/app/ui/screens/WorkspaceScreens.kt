@@ -118,10 +118,11 @@ fun FeatureScreen(
     destination: AppDestination,
     contentPadding: PaddingValues,
     githubViewModel: GithubViewModel,
+    onOpenFiles: () -> Unit,
 ) {
     when (destination) {
         AppDestination.GITHUB -> GithubScreen(contentPadding, githubViewModel)
-        AppDestination.PROJECTS -> ProjectsScreen(contentPadding, githubViewModel)
+        AppDestination.PROJECTS -> ProjectsScreen(contentPadding, githubViewModel, onOpenFiles)
         AppDestination.FILES -> FilesScreen(contentPadding, githubViewModel)
         AppDestination.HISTORY -> GitHistoryScreen(contentPadding, githubViewModel)
         else -> {

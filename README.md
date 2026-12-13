@@ -1,6 +1,6 @@
 # DevHarness-AI
 
-Open-source Android development workspace. Phase 1 is complete and validated. Phase 2 adds real GitHub authorization and repository/project management interfaces; AI execution and terminal sessions remain pending.
+Open-source Android development workspace. Phase 1 is complete and validated. Phase 2 implements GitHub App authorization and repository/project management APIs and screens; using GitHub requires registering/configuring the App described in `backend/README.md`. AI execution and terminal sessions remain pending.
 
 ## Interface design requirements
 
@@ -32,18 +32,23 @@ Prioritize the interface in this order:
 
 The Android app is configured for compile/target SDK 36, min SDK 26, Kotlin 2.2.21, Android Gradle Plugin 8.13.2, and Gradle 8.13. Gradle Wrapper is included and verifies the Gradle distribution SHA-256; CI also runs Gradle's official Wrapper JAR validation action. It uses JDK 17 for its supported build toolchain.
 
-Open `android/` in Android Studio or build it with JDK 17 and Android SDK platform/build tools 36:
+Open `android/` in Android Studio or build it with JDK 17 and Android SDK platform/build tools 36. Configure the HTTPS backend origin with a Gradle property:
 
 ```sh
 cd android
-./gradlew :app:testDebugUnitTest :app:assembleDebug
+./gradlew -PdevharnessBackendUrl=https://your-backend.example :app:testDebugUnitTest :app:assembleDebug
 ```
 
-The initial navigation includes Home, Projects, Editor, AI Chat, Agents, Terminal, Files, GitHub, History, and Settings. Sections without functionality are marked as pending; no sample repository, terminal, AI response, or agent activity is simulated. Theme switching works for the current app session.
+The HTTPS backend URL is required at build time; there is no insecure HTTP fallback. Use
+the real backend origin for a usable APK. CI uses the reserved `.invalid` domain only to
+compile and test without connecting to a service; its APK artifact is not preconfigured
+for GitHub access.
+
+The initial navigation includes Home, Projects, Editor, AI Chat, Agents, Terminal, Files, GitHub, History, and Settings. GitHub screens connect to the configured backend; no connection or repository is shown as successful until the backend returns real data. GitHub bearer sessions remain in memory on Android and require reconnection after app process termination. Sections without functionality remain marked pending; no sample repository, terminal, AI response, or agent activity is simulated. Theme switching works for the current app session.
 
 The Android UI is Compose-based; stateful app settings are held by a `ViewModel` and rendered by composables. Navigation and screens are contained in the single `:app` module.
 
-`.github/workflows/android.yml` runs on pushes/PRs touching Android files and can be started manually from **Actions → Android validation → Run workflow**. It uses Temurin JDK 17, the checked-in Gradle 8.13 Wrapper, Android SDK 36/build-tools 36.0.0, runs `./gradlew :app:testDebugUnitTest :app:assembleDebug` from `android/`, and saves test XML reports when available.
+`.github/workflows/android.yml` runs on pushes/PRs touching Android files and can be started manually from **Actions → Android validation → Run workflow**. It uses Temurin JDK 17, the checked-in Gradle 8.13 Wrapper, Android SDK 36/build-tools 36.0.0, runs `./gradlew -PdevharnessBackendUrl=https://backend.example.invalid :app:testDebugUnitTest :app:assembleDebug` from `android/`, and saves test XML reports when available.
 
 After a successful run, open the run's **Artifacts** section and download `devharness-debug-apk`; unzip it to retrieve `app-debug.apk`. The `android-test-results` artifact contains XML reports when tests produced them. Artifacts expire after 7 days. These are CI test artifacts, not a release.
 
@@ -59,7 +64,7 @@ cp .env.example .env
 npm run dev
 ```
 
-The server binds to `127.0.0.1` by default. `GET /health` is a liveness check; `GET /ready` checks PostgreSQL connectivity. The `/ws` WebSocket endpoint currently accepts the transport handshake and then closes with an explicit “not implemented” status. Do not expose this scaffold publicly.
+The server binds to `127.0.0.1` by default. `GET /health` is a liveness check; `GET /ready` checks PostgreSQL connectivity. The `/ws` WebSocket endpoint currently accepts the transport handshake and then closes with an explicit “not implemented” status. To use GitHub from Android, configure the GitHub App and expose the backend through a TLS-terminating HTTPS endpoint; do not expose the unencrypted local listener publicly.
 
 AI provider and Model Router interfaces are defined under `backend/src/ai`. The OpenCode adapter reports itself unavailable and does not execute commands.
 
@@ -73,8 +78,8 @@ npm test
 
 ## Current implementation status
 
-Implemented: Android navigation shell, dark/light session theme switch, backend health/readiness endpoints, WebSocket scaffold, PostgreSQL pool configuration, AI provider/Model Router contracts, and basic backend tests.
+Implemented: Android navigation shell, dark/light session theme switch, GitHub authorization flow with CSRF state and PKCE, account/repository views, account-scoped project cloning, protected file reads, Git branches/history/diff/status, backend health/readiness endpoints, WebSocket scaffold, PostgreSQL pool configuration, AI provider/Model Router contracts, and backend tests. GitHub authorization and cloning remain unverified against GitHub until real GitHub App credentials and a reachable HTTPS backend are configured.
 
 Pending: code editing, AI provider execution, OpenCode command execution, terminal sessions, agents, and persistent settings.
 
-The backend CI workflow validates the Node.js service. Android compilation must be run in an environment with the Android SDK; the repository does not claim an Android build has passed.
+The backend CI workflow validates the Node.js service. Android compilation is verified by the Android GitHub Actions workflow on JDK 17 and Android SDK 36.

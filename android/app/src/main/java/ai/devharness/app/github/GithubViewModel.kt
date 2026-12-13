@@ -1,7 +1,6 @@
 package ai.devharness.app.github
 
 import android.app.Application
-import android.content.Context
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import ai.devharness.app.BuildConfig
@@ -10,6 +9,10 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.flow.collect
+import java.security.MessageDigest
+import java.security.SecureRandom
+import android.util.Base64
 import org.json.JSONArray
 import org.json.JSONObject
 import java.net.HttpURLConnection
@@ -17,7 +20,6 @@ import java.net.URLEncoder
 import java.net.URL
 
 class GithubViewModel(application: Application) : AndroidViewModel(application) {
-    private val preferences = application.getSharedPreferences("devharness", Context.MODE_PRIVATE)
     private val baseUrl = BuildConfig.BACKEND_URL
 
     private val _account = MutableStateFlow<GithubAccount?>(null)
@@ -53,39 +55,68 @@ class GithubViewModel(application: Application) : AndroidViewModel(application) 
     var selectedProjectId: String? = null
         private set
 
-    val sessionToken: String?
-        get() = preferences.getString("github_session", null)
-
-    val connectedLogin: String?
-        get() = preferences.getString("github_login", null)
-
     init {
-        if (sessionToken != null) {
-            refreshAccount()
-            refreshRepositories()
-            refreshProjects()
+        viewModelScope.launch {
+            GithubSessionStore.session.collect { session ->
+                if (session != null) {
+                    refreshAccount()
+                    refreshRepositories()
+                    refreshProjects()
+                } else {
+                    _account.value = null
+                    _repositories.value = emptyList()
+                    _projects.value = emptyList()
+                }
+            }
         }
+        viewModelScope.launch {
+            GithubSessionStore.error.collect { message ->
+                _error.value = message
+            }
+        }
+    }
+
+    fun authorizationUrl(): String {
+        val random = ByteArray(32).also(SecureRandom()::nextBytes)
+        val verifier = Base64.encodeToString(
+            random,
+            Base64.URL_SAFE or Base64.NO_PADDING or Base64.NO_WRAP,
+        )
+        val challenge = Base64.encodeToString(
+            MessageDigest.getInstance("SHA-256").digest(verifier.toByteArray(Charsets.US_ASCII)),
+            Base64.URL_SAFE or Base64.NO_PADDING or Base64.NO_WRAP,
+        )
+        GithubSessionStore.pendingCodeVerifier = verifier
+        val redirect = URLEncoder.encode("devharness://oauth/callback", Charsets.UTF_8.name())
+        return "$baseUrl/api/v1/auth/github/start?redirect_uri=$redirect" +
+            "&code_challenge=$challenge&code_challenge_method=S256"
     }
 
     fun clearError() {
         _error.value = null
     }
 
+    fun setError(message: String) {
+        _error.value = message
+    }
+
     fun disconnect() {
-        val token = sessionToken ?: return
+        val token = GithubSessionStore.session.value?.token ?: return
         viewModelScope.launch {
-            withContext(Dispatchers.IO) {
-                request("/api/v1/auth/github/logout", "POST", token)
+            try {
+                withContext(Dispatchers.IO) {
+                    request("/api/v1/auth/github/logout", "POST", token)
+                }
+            } catch (exception: Exception) {
+                _error.value = exception.message
+            } finally {
+                GithubSessionStore.setSession(null)
             }
-            preferences.edit().remove("github_session").remove("github_login").apply()
-            _account.value = null
-            _repositories.value = emptyList()
-            _projects.value = emptyList()
         }
     }
 
     fun refreshAccount() {
-        val token = sessionToken ?: return
+        val token = GithubSessionStore.session.value?.token ?: return
         viewModelScope.launch {
             _loading.value = true
             try {
@@ -107,7 +138,7 @@ class GithubViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun refreshRepositories(query: String = "") {
-        val token = sessionToken ?: return
+        val token = GithubSessionStore.session.value?.token ?: return
         viewModelScope.launch {
             _loading.value = true
             try {
@@ -142,16 +173,13 @@ class GithubViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun createProject(repository: GithubRepository) {
-        val token = sessionToken ?: return
+        val token = GithubSessionStore.session.value?.token ?: return
         viewModelScope.launch {
             _loading.value = true
             try {
                 val body = JSONObject()
                     .put("owner", repository.owner)
                     .put("repository", repository.name)
-                    .put("cloneUrl", "https://github.com/${repository.owner}/${repository.name}.git")
-                    .put("defaultBranch", repository.defaultBranch)
-                    .put("private", repository.private)
                     .toString()
                 val result = withContext(Dispatchers.IO) {
                     request("/api/v1/projects", "POST", token, body)
@@ -168,7 +196,7 @@ class GithubViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun refreshProjects() {
-        val token = sessionToken ?: return
+        val token = GithubSessionStore.session.value?.token ?: return
         viewModelScope.launch {
             try {
                 val result = withContext(Dispatchers.IO) {
@@ -198,7 +226,7 @@ class GithubViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun refreshFiles(projectId: String, directory: String = ".") {
-        val token = sessionToken ?: return
+        val token = GithubSessionStore.session.value?.token ?: return
         viewModelScope.launch {
             try {
                 val encoded = URLEncoder.encode(directory, Charsets.UTF_8.name())
@@ -222,7 +250,7 @@ class GithubViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun openFile(projectId: String, path: String) {
-        val token = sessionToken ?: return
+        val token = GithubSessionStore.session.value?.token ?: return
         viewModelScope.launch {
             try {
                 val encoded = URLEncoder.encode(path, Charsets.UTF_8.name())
@@ -239,9 +267,10 @@ class GithubViewModel(application: Application) : AndroidViewModel(application) 
                 _error.value = exception.message
             }
         }
+    }
 
-        fun refreshGit(projectId: String) {
-            val token = sessionToken ?: return
+    fun refreshGit(projectId: String) {
+            val token = GithubSessionStore.session.value?.token ?: return
             viewModelScope.launch {
                 try {
                     val branchesResult = withContext(Dispatchers.IO) {
@@ -263,15 +292,15 @@ class GithubViewModel(application: Application) : AndroidViewModel(application) 
                             item.optString("date"),
                             item.optString("message"),
                         )
-                    }
+                }
                 } catch (exception: Exception) {
                     _error.value = exception.message
-                }
             }
         }
+        }
 
-        fun loadDiff(projectId: String, base: String, head: String) {
-            val token = sessionToken ?: return
+    fun loadDiff(projectId: String, base: String, head: String) {
+            val token = GithubSessionStore.session.value?.token ?: return
             viewModelScope.launch {
                 try {
                     val encodedBase = URLEncoder.encode(base, Charsets.UTF_8.name())
@@ -297,6 +326,8 @@ class GithubViewModel(application: Application) : AndroidViewModel(application) 
         token: String,
         body: String? = null,
     ): String {
+        val backendUrl = URL(baseUrl)
+        require(backendUrl.protocol == "https") { "Backend URL must use HTTPS" }
         val connection = URL(baseUrl + path).openConnection() as HttpURLConnection
         connection.requestMethod = method
         connection.connectTimeout = 15_000

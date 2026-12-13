@@ -26,8 +26,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
-import ai.devharness.app.BuildConfig
 import ai.devharness.app.github.GithubRepository
+import ai.devharness.app.github.GithubSessionStore
 import ai.devharness.app.github.GithubViewModel
 import ai.devharness.app.github.Project
 
@@ -54,10 +54,14 @@ fun GithubScreen(
         item {
             if (account == null) {
                 Button(onClick = {
-                    val redirect = "devharness://oauth/callback"
-                    val url = "${BuildConfig.BACKEND_URL}/api/v1/auth/github/start?redirect_uri=" +
-                        java.net.URLEncoder.encode(redirect, Charsets.UTF_8.name())
-                    context.startActivity(Intent(Intent.ACTION_VIEW, android.net.Uri.parse(url)))
+                    try {
+                        context.startActivity(
+                            Intent(Intent.ACTION_VIEW, android.net.Uri.parse(viewModel.authorizationUrl())),
+                        )
+                    } catch (_: Exception) {
+                        GithubSessionStore.clearPendingCodeVerifier()
+                        viewModel.setError("No se pudo abrir el navegador de autorización")
+                    }
                 }) {
                     Text("Conectar GitHub")
                 }
@@ -119,6 +123,7 @@ private fun RepositoryCard(
 fun ProjectsScreen(
     contentPadding: PaddingValues,
     viewModel: GithubViewModel,
+    onOpenFiles: () -> Unit,
 ) {
     val projects by viewModel.projects.collectAsState()
     val error by viewModel.error.collectAsState()
@@ -130,7 +135,10 @@ fun ProjectsScreen(
         item { Text("Proyectos", style = MaterialTheme.typography.headlineMedium) }
         error?.let { item { Text(it, color = MaterialTheme.colorScheme.error) } }
         items(projects) { project ->
-            ProjectCard(project, onOpen = { viewModel.selectProject(project) })
+            ProjectCard(project, onOpen = {
+                viewModel.selectProject(project)
+                onOpenFiles()
+            })
         }
         if (projects.isEmpty()) {
             item {
@@ -190,71 +198,71 @@ fun FilesScreen(
                         Text("${entry.type} · ${entry.size} bytes", style = MaterialTheme.typography.bodySmall)
                     }
                 }
-
-                @Composable
-                fun GitHistoryScreen(
-                    contentPadding: PaddingValues,
-                    viewModel: GithubViewModel,
-                ) {
-                    val branches by viewModel.branches.collectAsState()
-                    val commits by viewModel.commits.collectAsState()
-                    val diff by viewModel.diff.collectAsState()
-                    val selected = viewModel.selectedProjectId
-                    val error by viewModel.error.collectAsState()
-                    var base by remember { mutableStateOf("") }
-                    var head by remember { mutableStateOf("HEAD") }
-
-                    LazyColumn(
-                        modifier = Modifier.fillMaxSize().padding(contentPadding),
-                        contentPadding = PaddingValues(16.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        item { Text("Historial Git", style = MaterialTheme.typography.headlineMedium) }
-                        if (selected == null) {
-                            item { Text("Selecciona un proyecto desde la sección Proyectos.") }
-                        } else {
-                            item {
-                                Button(onClick = { viewModel.refreshGit(selected) }) { Text("Consultar ramas y commits") }
-                            }
-                            item { Text("Ramas: ${branches.joinToString()}", style = MaterialTheme.typography.bodyMedium) }
-                            items(commits) { commit ->
-                                Card(modifier = Modifier.fillMaxWidth()) {
-                                    Column(modifier = Modifier.padding(12.dp)) {
-                                        Text(commit.message, style = MaterialTheme.typography.titleSmall)
-                                        Text("${commit.author} · ${commit.date}")
-                                        Text(commit.sha.take(12), style = MaterialTheme.typography.bodySmall)
-                                    }
-                                }
-                            }
-                            item {
-                                OutlinedTextField(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    value = base,
-                                    onValueChange = { base = it },
-                                    label = { Text("Base") },
-                                    singleLine = true,
-                                )
-                            }
-                            item {
-                                OutlinedTextField(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    value = head,
-                                    onValueChange = { head = it },
-                                    label = { Text("Head") },
-                                    singleLine = true,
-                                )
-                            }
-                            item {
-                                Button(onClick = { viewModel.loadDiff(selected, base, head) }) { Text("Ver diferencias") }
-                            }
-                            diff?.let { item { Card(modifier = Modifier.fillMaxWidth()) { Text(it, modifier = Modifier.padding(12.dp)) } } }
-                        }
-                        error?.let { item { Text(it, color = MaterialTheme.colorScheme.error) } }
-                    }
-                }
             }
         }
         error?.let { item { Text(it, color = MaterialTheme.colorScheme.error) } }
         fileContent?.let { item { Card(modifier = Modifier.fillMaxWidth()) { Text(it, modifier = Modifier.padding(12.dp)) } } }
+    }
+}
+
+@Composable
+fun GitHistoryScreen(
+    contentPadding: PaddingValues,
+    viewModel: GithubViewModel,
+) {
+    val branches by viewModel.branches.collectAsState()
+    val commits by viewModel.commits.collectAsState()
+    val diff by viewModel.diff.collectAsState()
+    val selected = viewModel.selectedProjectId
+    val error by viewModel.error.collectAsState()
+    var base by remember { mutableStateOf("") }
+    var head by remember { mutableStateOf("HEAD") }
+
+    LazyColumn(
+        modifier = Modifier.fillMaxSize().padding(contentPadding),
+        contentPadding = PaddingValues(16.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        item { Text("Historial Git", style = MaterialTheme.typography.headlineMedium) }
+        if (selected == null) {
+            item { Text("Selecciona un proyecto desde la sección Proyectos.") }
+        } else {
+            item {
+                Button(onClick = { viewModel.refreshGit(selected) }) { Text("Consultar ramas y commits") }
+            }
+            item { Text("Ramas: ${branches.joinToString()}", style = MaterialTheme.typography.bodyMedium) }
+            items(commits) { commit ->
+                Card(modifier = Modifier.fillMaxWidth()) {
+                    Column(modifier = Modifier.padding(12.dp)) {
+                        Text(commit.message, style = MaterialTheme.typography.titleSmall)
+                        Text("${commit.author} · ${commit.date}")
+                        Text(commit.sha.take(12), style = MaterialTheme.typography.bodySmall)
+                    }
+                }
+            }
+            item {
+                OutlinedTextField(
+                    modifier = Modifier.fillMaxWidth(),
+                    value = base,
+                    onValueChange = { base = it },
+                    label = { Text("Base") },
+                    singleLine = true,
+                )
+            }
+            item {
+                OutlinedTextField(
+                    modifier = Modifier.fillMaxWidth(),
+                    value = head,
+                    onValueChange = { head = it },
+                    label = { Text("Head") },
+                    singleLine = true,
+                )
+            }
+            item {
+                Button(onClick = { viewModel.loadDiff(selected, base, head) }) { Text("Ver diferencias") }
+            }
+            diff?.let { item { Card(modifier = Modifier.fillMaxWidth()) { Text(it, modifier = Modifier.padding(12.dp)) } } }
+        }
+        error?.let { item { Text(it, color = MaterialTheme.colorScheme.error) } }
     }
 }

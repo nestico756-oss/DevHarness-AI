@@ -35,7 +35,7 @@ jobs:
       - name: Verify Gradle Wrapper
         run: ./gradlew --no-daemon --version
       - name: Run Android unit tests and assemble debug APK
-        run: ./gradlew --no-daemon :app:testDebugUnitTest :app:assembleDebug
+        run: ./gradlew --no-daemon -PdevharnessBackendUrl=https://backend.example.invalid :app:testDebugUnitTest :app:assembleDebug
       - name: Upload Android test XML reports
         if: always()
         uses: actions/upload-artifact@v7

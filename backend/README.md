@@ -30,22 +30,38 @@ authorization, TLS, proxy trust, and production session storage have been config
 
 ## GitHub Phase 2 configuration
 
-Configure a GitHub OAuth App or GitHub App OAuth user authorization with the callback
-`http://127.0.0.1:3000/api/v1/auth/github/callback`, then set:
+Create a GitHub App and enable **Request user authorization (OAuth) during installation**.
+Set the App permissions to **Metadata: read-only** and **Contents: read and write** only.
+Install it for **Only select repositories** and select the repositories to expose. Do not
+grant organization administration, Actions, secrets, issues, or other permissions. Set the
+App callback URL to the public HTTPS address of the backend, ending in
+`/api/v1/auth/github/callback`, then set:
 
 - `GITHUB_CLIENT_ID`
 - `GITHUB_CLIENT_SECRET`
 - `GITHUB_OAUTH_REDIRECT_URI`
 - `DEVHARNESS_WORKSPACE_ROOT`
 
-`GITHUB_APP_ID` and `GITHUB_APP_PRIVATE_KEY_PATH` are optional GitHub App identity settings.
-They are not required for user authorization and are never shipped in the Android APK.
-Do not commit a real client secret or private key.
+The client ID and secret are the GitHub App's OAuth credentials. The app does not need its
+private key for this user-authorization flow. Never put the client secret or private key in
+Android, versioned configuration, or logs. Leave credentials blank until the App exists.
+The sample callback host is deliberately non-routable and must be replaced with the backend's
+real HTTPS callback before authorization can work.
 
-The browser flow starts at `GET /api/v1/auth/github/start`. It generates a one-time state,
-exchanges the callback code, creates an opaque bearer session, and redirects back to the
-Android `devharness://oauth/callback` deep link. Logout revokes the session from the backend
-and attempts credential revocation with GitHub when client credentials are configured.
+The browser flow starts at `GET /api/v1/auth/github/start`. It validates a PKCE S256 challenge,
+generates a one-time CSRF state, exchanges the callback code, and redirects a short-lived,
+single-use authorization code to the Android `devharness://oauth/callback` deep link. Android
+exchanges that code using its in-memory PKCE verifier; a deep-link-intercepting app cannot
+redeem it or obtain the bearer session. Backend sessions and GitHub credentials stay in
+backend memory, expire, and are lost on service restart. GitHub App refresh tokens are renewed
+when supplied by GitHub. Logout removes the local session and revokes the GitHub token.
+
+The GitHub App's callback URL is the public HTTPS backend endpoint above. Once the backend
+validates that callback, it redirects to the app's `devharness://oauth/callback` URI. The
+Android client requires an HTTPS backend URL. Set the Gradle property
+`devharnessBackendUrl` to the deployed HTTPS origin when building; the property is required
+and there is no cleartext fallback. The OAuth callback must be reachable by GitHub and
+configured exactly as `GITHUB_OAUTH_REDIRECT_URI`.
 
 Phase 2 API groups:
 
@@ -60,9 +76,11 @@ Phase 2 API groups:
 - `GET /api/v1/projects/:id/git/status`
 
 Project directories remain under `DEVHARNESS_WORKSPACE_ROOT`, outside Android storage.
-They are isolated by project ID. File paths are resolved and checked against the project
-root; binary files and files larger than 1 MiB are handled explicitly. Git operations do
-not push or commit. Branch creation is available only through an explicit API action.
+They are isolated by project ID and owning GitHub account; all project reads verify ownership.
+Only repositories confirmed through the authenticated GitHub API are cloned. File paths are
+resolved and checked against the project root; symlinks outside it are rejected, and binary
+files and files larger than 1 MiB are handled explicitly. Git operations do not push or commit.
+Branch creation is available only through an explicit API action.
 
 ## AI extension points
 

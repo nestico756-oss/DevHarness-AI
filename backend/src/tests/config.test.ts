@@ -9,8 +9,6 @@ test("configuration defaults to loopback and a development port", () => {
     databaseUrl: undefined,
     githubClientId: undefined,
     githubClientSecret: undefined,
-    githubAppId: undefined,
-    githubAppPrivateKeyPath: undefined,
     githubOAuthRedirectUri: undefined,
     githubAuthorizeUrl: "https://github.com/login/oauth/authorize",
     githubTokenUrl: "https://github.com/login/oauth/access_token",
