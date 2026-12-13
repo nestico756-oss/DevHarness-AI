@@ -4,6 +4,24 @@ plugins {
     alias(libs.plugins.kotlin.compose)
 }
 
+val configuredBackendUrl = providers.gradleProperty("devharnessBackendUrl")
+    .orNull
+    ?.trim()
+    .orEmpty()
+val parsedBackendUrl = runCatching { java.net.URI(configuredBackendUrl) }.getOrNull()
+require(
+    parsedBackendUrl != null
+        && parsedBackendUrl.scheme == "https"
+        && parsedBackendUrl.host != null
+        && parsedBackendUrl.rawUserInfo == null
+        && parsedBackendUrl.rawQuery == null
+        && parsedBackendUrl.rawFragment == null
+        && parsedBackendUrl.rawPath.orEmpty() in setOf("", "/"),
+) { "Set -PdevharnessBackendUrl to the deployed HTTPS backend origin" }
+val escapedBackendUrl = configuredBackendUrl
+    .replace("\\", "\\\\")
+    .replace("\"", "\\\"")
+
 android {
     namespace = "ai.devharness.app"
     compileSdk = 36
@@ -16,10 +34,12 @@ android {
         versionName = "0.1.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+        buildConfigField("String", "BACKEND_URL", "\"$escapedBackendUrl\"")
     }
 
     buildFeatures {
         compose = true
+        buildConfig = true
     }
 
     compileOptions {

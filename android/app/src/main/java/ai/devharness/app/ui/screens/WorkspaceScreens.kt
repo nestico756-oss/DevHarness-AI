@@ -19,6 +19,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import ai.devharness.app.ui.navigation.AppDestination
+import ai.devharness.app.github.GithubViewModel
 
 @Composable
 fun HomeScreen(
@@ -116,7 +117,15 @@ fun MoreScreen(
 fun FeatureScreen(
     destination: AppDestination,
     contentPadding: PaddingValues,
+    githubViewModel: GithubViewModel,
+    onOpenFiles: () -> Unit,
 ) {
+    when (destination) {
+        AppDestination.GITHUB -> GithubScreen(contentPadding, githubViewModel)
+        AppDestination.PROJECTS -> ProjectsScreen(contentPadding, githubViewModel, onOpenFiles)
+        AppDestination.FILES -> FilesScreen(contentPadding, githubViewModel)
+        AppDestination.HISTORY -> GitHistoryScreen(contentPadding, githubViewModel)
+        else -> {
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -130,6 +139,8 @@ fun FeatureScreen(
             description = "Esta sección todavía no proporciona esta funcionalidad.",
             implemented = false,
         )
+    }
+        }
     }
 }
 

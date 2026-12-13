@@ -18,10 +18,12 @@ import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
+import androidx.lifecycle.viewmodel.compose.viewModel
 import ai.devharness.app.ui.screens.FeatureScreen
 import ai.devharness.app.ui.screens.HomeScreen
 import ai.devharness.app.ui.screens.MoreScreen
 import ai.devharness.app.ui.screens.SettingsScreen
+import ai.devharness.app.github.GithubViewModel
 
 private const val MORE_ROUTE = "more"
 
@@ -31,6 +33,7 @@ fun DevHarnessNavigation(
     onThemeChange: (Boolean) -> Unit,
 ) {
     val navController = rememberNavController()
+    val githubViewModel: GithubViewModel = viewModel()
     val backStackEntry by navController.currentBackStackEntryAsState()
     val currentDestination = backStackEntry?.destination
     val bottomDestinations = listOf(
@@ -124,6 +127,8 @@ fun DevHarnessNavigation(
                             FeatureScreen(
                                 destination = destination,
                                 contentPadding = contentPadding,
+                                githubViewModel = githubViewModel,
+                                onOpenFiles = { navController.navigate(AppDestination.FILES.route) },
                             )
                         }
                     }

@@ -39,3 +39,4 @@ node_modules/
 backend/dist/
 backend/.env
 backend/coverage/
+backend/workspace/
