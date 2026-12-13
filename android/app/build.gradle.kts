@@ -1,3 +1,5 @@
+import java.net.URI
+
 plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.kotlin.android)
@@ -8,7 +10,7 @@ val configuredBackendUrl = providers.gradleProperty("devharnessBackendUrl")
     .orNull
     ?.trim()
     .orEmpty()
-val parsedBackendUrl = runCatching { java.net.URI(configuredBackendUrl) }.getOrNull()
+val parsedBackendUrl = runCatching { URI(configuredBackendUrl) }.getOrNull()
 require(
     parsedBackendUrl != null
         && parsedBackendUrl.scheme == "https"
