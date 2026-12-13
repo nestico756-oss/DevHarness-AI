@@ -47,14 +47,14 @@ fun HomeScreen(
         item {
             StatusCard(
                 title = "Implementado",
-                description = "Navegación inicial y cambio de tema oscuro/claro.",
+                description = "Navegación inicial, cambio de tema oscuro/claro y conexión con GitHub/proyectos cuando el backend está configurado.",
                 implemented = true,
             )
         }
         item {
             StatusCard(
                 title = "Pendiente",
-                description = "Acceso a repositorios, edición, chat IA, terminal, agentes e integración GitHub.",
+                description = "Edición, chat IA, terminal, agentes y ejecución remota; GitHub requiere una App y backend HTTPS configurados.",
                 implemented = false,
             )
         }

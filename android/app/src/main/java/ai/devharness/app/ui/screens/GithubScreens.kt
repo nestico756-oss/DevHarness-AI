@@ -39,7 +39,7 @@ fun GithubScreen(
     val context = LocalContext.current
     val account by viewModel.account.collectAsState()
     val repositories by viewModel.repositories.collectAsState()
-    val loading by viewModel.loading.collectAsState()
+    val loading by viewModel.repositoriesLoading.collectAsState()
     val error by viewModel.error.collectAsState()
     var query by remember { mutableStateOf("") }
 
@@ -87,12 +87,27 @@ fun GithubScreen(
                 singleLine = true,
             )
         }
+        if (account != null) {
+            item {
+                Button(onClick = { viewModel.refreshRepositories(query) }) {
+                    Text("Actualizar repositorios")
+                }
+            }
+        }
         if (loading) item { CircularProgressIndicator() }
         error?.let { message ->
             item { Text(message, color = MaterialTheme.colorScheme.error) }
         }
         items(repositories) { repository ->
             RepositoryCard(repository, onCreate = { viewModel.createProject(repository) })
+        }
+        if (account != null && !loading && repositories.isEmpty()) {
+            item {
+                Text(
+                    "No se encontraron repositorios accesibles.",
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
         }
     }
 }
@@ -126,6 +141,7 @@ fun ProjectsScreen(
     onOpenFiles: () -> Unit,
 ) {
     val projects by viewModel.projects.collectAsState()
+    val loading by viewModel.projectsLoading.collectAsState()
     val error by viewModel.error.collectAsState()
     LazyColumn(
         modifier = Modifier.fillMaxSize().padding(contentPadding),
@@ -133,6 +149,12 @@ fun ProjectsScreen(
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         item { Text("Proyectos", style = MaterialTheme.typography.headlineMedium) }
+        item {
+            Button(onClick = viewModel::refreshProjects) {
+                Text("Actualizar proyectos")
+            }
+        }
+        if (loading) item { CircularProgressIndicator() }
         error?.let { item { Text(it, color = MaterialTheme.colorScheme.error) } }
         items(projects) { project ->
             ProjectCard(project, onOpen = {
@@ -140,7 +162,7 @@ fun ProjectsScreen(
                 onOpenFiles()
             })
         }
-        if (projects.isEmpty()) {
+        if (!loading && projects.isEmpty()) {
             item {
                 Text(
                     "No hay proyectos locales registrados.",

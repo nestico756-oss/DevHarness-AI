@@ -9,18 +9,14 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import kotlinx.coroutines.flow.collect
 import java.security.MessageDigest
 import java.security.SecureRandom
 import android.util.Base64
-import org.json.JSONArray
 import org.json.JSONObject
-import java.net.HttpURLConnection
 import java.net.URLEncoder
-import java.net.URL
 
 class GithubViewModel(application: Application) : AndroidViewModel(application) {
-    private val baseUrl = BuildConfig.BACKEND_URL
+    private val httpClient = BackendHttpClient(BuildConfig.BACKEND_URL)
 
     private val _account = MutableStateFlow<GithubAccount?>(null)
     val account = _account.asStateFlow()
@@ -51,6 +47,12 @@ class GithubViewModel(application: Application) : AndroidViewModel(application) 
 
     private val _loading = MutableStateFlow(false)
     val loading = _loading.asStateFlow()
+
+    private val _repositoriesLoading = MutableStateFlow(false)
+    val repositoriesLoading = _repositoriesLoading.asStateFlow()
+
+    private val _projectsLoading = MutableStateFlow(false)
+    val projectsLoading = _projectsLoading.asStateFlow()
 
     var selectedProjectId: String? = null
         private set
@@ -88,7 +90,7 @@ class GithubViewModel(application: Application) : AndroidViewModel(application) 
         )
         GithubSessionStore.pendingCodeVerifier = verifier
         val redirect = URLEncoder.encode("devharness://oauth/callback", Charsets.UTF_8.name())
-        return "$baseUrl/api/v1/auth/github/start?redirect_uri=$redirect" +
+        return "${BuildConfig.BACKEND_URL.trimEnd('/')}/api/v1/auth/github/start?redirect_uri=$redirect" +
             "&code_challenge=$challenge&code_challenge_method=S256"
     }
 
@@ -105,10 +107,10 @@ class GithubViewModel(application: Application) : AndroidViewModel(application) 
         viewModelScope.launch {
             try {
                 withContext(Dispatchers.IO) {
-                    request("/api/v1/auth/github/logout", "POST", token)
+                    httpClient.post("/api/v1/auth/github/logout", token)
                 }
             } catch (exception: Exception) {
-                _error.value = exception.message
+                _error.value = describeError(exception)
             } finally {
                 GithubSessionStore.setSession(null)
             }
@@ -121,16 +123,11 @@ class GithubViewModel(application: Application) : AndroidViewModel(application) 
             _loading.value = true
             try {
                 val result = withContext(Dispatchers.IO) {
-                    request("/api/v1/github/account", "GET", token)
+                    httpClient.get("/api/v1/github/account", token)
                 }
-                val json = JSONObject(result)
-                _account.value = GithubAccount(
-                    json.optString("login"),
-                    json.optString("name").ifBlank { null },
-                    json.optString("avatarUrl").ifBlank { null },
-                )
+                _account.value = GithubApiParser.parseAccount(result)
             } catch (exception: Exception) {
-                _error.value = exception.message
+                _error.value = describeError(exception)
             } finally {
                 _loading.value = false
             }
@@ -140,24 +137,12 @@ class GithubViewModel(application: Application) : AndroidViewModel(application) 
     fun refreshRepositories(query: String = "") {
         val token = GithubSessionStore.session.value?.token ?: return
         viewModelScope.launch {
-            _loading.value = true
+            _repositoriesLoading.value = true
             try {
                 val result = withContext(Dispatchers.IO) {
-                    request("/api/v1/github/repos?per_page=100", "GET", token)
+                    httpClient.get("/api/v1/github/repos?per_page=100", token)
                 }
-                val array = JSONArray(result)
-                val all = (0 until array.length()).map { index ->
-                    val item = array.getJSONObject(index)
-                    GithubRepository(
-                        item.optLong("id"),
-                        item.optString("name"),
-                        item.optJSONObject("owner")?.optString("login")
-                            ?: item.optString("owner"),
-                        item.optString("description").ifBlank { null },
-                        item.optString("defaultBranch"),
-                        item.optBoolean("private"),
-                    )
-                }
+                val all = GithubApiParser.parseRepositories(result)
                 val needle = query.trim().lowercase()
                 _repositories.value = if (needle.isBlank()) all else all.filter {
                     it.name.lowercase().contains(needle)
@@ -165,9 +150,9 @@ class GithubViewModel(application: Application) : AndroidViewModel(application) 
                         || it.description?.lowercase()?.contains(needle) == true
                 }
             } catch (exception: Exception) {
-                _error.value = exception.message
+                _error.value = describeError(exception)
             } finally {
-                _loading.value = false
+                _repositoriesLoading.value = false
             }
         }
     }
@@ -175,22 +160,22 @@ class GithubViewModel(application: Application) : AndroidViewModel(application) 
     fun createProject(repository: GithubRepository) {
         val token = GithubSessionStore.session.value?.token ?: return
         viewModelScope.launch {
-            _loading.value = true
+            _projectsLoading.value = true
             try {
                 val body = JSONObject()
                     .put("owner", repository.owner)
                     .put("repository", repository.name)
                     .toString()
                 val result = withContext(Dispatchers.IO) {
-                    request("/api/v1/projects", "POST", token, body)
+                    httpClient.post("/api/v1/projects", token, body)
                 }
                 val json = JSONObject(result)
                 selectedProjectId = json.optString("id")
                 refreshProjects()
             } catch (exception: Exception) {
-                _error.value = exception.message
+                _error.value = describeError(exception)
             } finally {
-                _loading.value = false
+                _projectsLoading.value = false
             }
         }
     }
@@ -198,24 +183,16 @@ class GithubViewModel(application: Application) : AndroidViewModel(application) 
     fun refreshProjects() {
         val token = GithubSessionStore.session.value?.token ?: return
         viewModelScope.launch {
+            _projectsLoading.value = true
             try {
                 val result = withContext(Dispatchers.IO) {
-                    request("/api/v1/projects", "GET", token)
+                    httpClient.get("/api/v1/projects", token)
                 }
-                val array = JSONArray(result)
-                _projects.value = (0 until array.length()).map { index ->
-                    val item = array.getJSONObject(index)
-                    Project(
-                        item.optString("id"),
-                        item.optString("owner"),
-                        item.optString("repository"),
-                        item.optString("defaultBranch"),
-                        item.optBoolean("private"),
-                        item.optString("syncStatus"),
-                    )
-                }
+                _projects.value = GithubApiParser.parseProjects(result)
             } catch (exception: Exception) {
-                _error.value = exception.message
+                _error.value = describeError(exception)
+            } finally {
+                _projectsLoading.value = false
             }
         }
     }
@@ -231,20 +208,11 @@ class GithubViewModel(application: Application) : AndroidViewModel(application) 
             try {
                 val encoded = URLEncoder.encode(directory, Charsets.UTF_8.name())
                 val result = withContext(Dispatchers.IO) {
-                    request("/api/v1/projects/$projectId/files/tree?path=$encoded", "GET", token)
+                    httpClient.get("/api/v1/projects/$projectId/files/tree?path=$encoded", token)
                 }
-                val array = JSONArray(result)
-                _files.value = (0 until array.length()).map { index ->
-                    val item = array.getJSONObject(index)
-                    FileEntry(
-                        item.optString("name"),
-                        item.optString("path"),
-                        item.optString("type"),
-                        item.optLong("size"),
-                    )
-                }
+                _files.value = GithubApiParser.parseFiles(result)
             } catch (exception: Exception) {
-                _error.value = exception.message
+                _error.value = describeError(exception)
             }
         }
     }
@@ -255,7 +223,7 @@ class GithubViewModel(application: Application) : AndroidViewModel(application) 
             try {
                 val encoded = URLEncoder.encode(path, Charsets.UTF_8.name())
                 val result = withContext(Dispatchers.IO) {
-                    request("/api/v1/projects/$projectId/files/content?path=$encoded", "GET", token)
+                    httpClient.get("/api/v1/projects/$projectId/files/content?path=$encoded", token)
                 }
                 val json = JSONObject(result)
                 _fileContent.value = if (json.optBoolean("binary")) {
@@ -264,7 +232,7 @@ class GithubViewModel(application: Application) : AndroidViewModel(application) 
                     json.optString("content")
                 }
             } catch (exception: Exception) {
-                _error.value = exception.message
+                _error.value = describeError(exception)
             }
         }
     }
@@ -274,29 +242,17 @@ class GithubViewModel(application: Application) : AndroidViewModel(application) 
             viewModelScope.launch {
                 try {
                     val branchesResult = withContext(Dispatchers.IO) {
-                        request("/api/v1/projects/$projectId/git/branches", "GET", token)
+                        httpClient.get("/api/v1/projects/$projectId/git/branches", token)
                     }
-                    val branchJson = JSONObject(branchesResult)
-                    val branchArray = branchJson.optJSONArray("branches") ?: JSONArray()
-                    _branches.value = (0 until branchArray.length()).map { branchArray.optString(it) }
+                    _branches.value = GithubApiParser.parseBranches(branchesResult).second
 
                     val commitsResult = withContext(Dispatchers.IO) {
-                        request("/api/v1/projects/$projectId/git/commits?limit=30", "GET", token)
+                        httpClient.get("/api/v1/projects/$projectId/git/commits?limit=30", token)
                     }
-                    val commitArray = JSONArray(commitsResult)
-                    _commits.value = (0 until commitArray.length()).map { index ->
-                        val item = commitArray.getJSONObject(index)
-                        GitCommit(
-                            item.optString("sha"),
-                            item.optString("author"),
-                            item.optString("date"),
-                            item.optString("message"),
-                        )
-                }
+                    _commits.value = GithubApiParser.parseCommits(commitsResult)
                 } catch (exception: Exception) {
-                    _error.value = exception.message
+                    _error.value = describeError(exception)
             }
-        }
         }
 
     fun loadDiff(projectId: String, base: String, head: String) {
@@ -306,50 +262,33 @@ class GithubViewModel(application: Application) : AndroidViewModel(application) 
                     val encodedBase = URLEncoder.encode(base, Charsets.UTF_8.name())
                     val encodedHead = URLEncoder.encode(head, Charsets.UTF_8.name())
                     val result = withContext(Dispatchers.IO) {
-                        request(
+                        httpClient.get(
                             "/api/v1/projects/$projectId/git/diff?base=$encodedBase&head=$encodedHead",
-                            "GET",
                             token,
                         )
                     }
-                    _diff.value = JSONObject(result).optString("diff")
+                    _diff.value = GithubApiParser.parseDiff(result)
                 } catch (exception: Exception) {
-                    _error.value = exception.message
+                    _error.value = describeError(exception)
                 }
             }
         }
 
-    private fun request(
-        path: String,
-        method: String,
-        token: String,
-        body: String? = null,
-    ): String {
-        val backendUrl = URL(baseUrl)
-        require(backendUrl.protocol == "https") { "Backend URL must use HTTPS" }
-        val connection = URL(baseUrl + path).openConnection() as HttpURLConnection
-        connection.requestMethod = method
-        connection.connectTimeout = 15_000
-        connection.readTimeout = 30_000
-        connection.setRequestProperty("Authorization", "Bearer $token")
-        connection.setRequestProperty("Accept", "application/json")
-        if (body != null) connection.setRequestProperty("Content-Type", "application/json")
-        if (body != null) {
-            connection.doOutput = true
-            connection.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
-        }
-        val code = connection.responseCode
-        val stream = if (code in 200..299) connection.inputStream else connection.errorStream
-        val text = stream?.bufferedReader()?.use { it.readText() } ?: ""
-        connection.disconnect()
-        if (code !in 200..299) {
-            val message = try {
-                JSONObject(text).optString("message").ifBlank { JSONObject(text).optString("error") }
-            } catch (_: Exception) {
-                "HTTP $code"
+    private fun describeError(exception: Exception): String {
+        if (exception is BackendHttpException) {
+            return when (exception.status) {
+                401 -> {
+                    GithubSessionStore.setSession(null)
+                    "La sesión GitHub expiró. Vuelve a conectar tu cuenta."
+                }
+                403 -> "GitHub denegó la operación por permisos insuficientes."
+                404 -> "El proyecto o recurso ya no está disponible."
+                429 -> "GitHub ha limitado las solicitudes. Inténtalo nuevamente más tarde."
+                413 -> "El archivo o diff supera el límite permitido."
+                in 500..599 -> "El backend no pudo completar la operación. Inténtalo nuevamente."
+                else -> exception.message.ifBlank { "No se pudo completar la solicitud." }
             }
-            throw IllegalStateException(message.ifBlank { "HTTP $code" })
         }
-        return text
+        return "No se pudo conectar con el backend. Comprueba la conexión y la URL configurada."
     }
 }
