@@ -30,21 +30,22 @@ Prioritize the interface in this order:
 
 ## Android app
 
-The Android app is configured for compile/target SDK 36, min SDK 26, Kotlin 2.2.21, Android Gradle Plugin 8.13.2, and Gradle 8.13. It uses JDK 17 for its supported build toolchain.
+The Android app is configured for compile/target SDK 36, min SDK 26, Kotlin 2.2.21, Android Gradle Plugin 8.13.2, and Gradle 8.13. Gradle Wrapper is included and verifies the Gradle distribution SHA-256; CI also runs Gradle's official Wrapper JAR validation action. It uses JDK 17 for its supported build toolchain.
 
-Open `android/` in Android Studio or build it where Gradle 8.13 and Android SDK platform/build tools 36 are installed:
+Open `android/` in Android Studio or build it with JDK 17 and Android SDK platform/build tools 36:
 
 ```sh
 cd android
-gradle :app:assembleDebug
-gradle :app:testDebugUnitTest
+./gradlew :app:testDebugUnitTest :app:assembleDebug
 ```
 
-The project has no Gradle wrapper yet. The initial navigation includes Home, Projects, Editor, AI Chat, Agents, Terminal, Files, GitHub, History, and Settings. Sections without functionality are marked as pending; no sample repository, terminal, AI response, or agent activity is simulated. Theme switching works for the current app session.
+The initial navigation includes Home, Projects, Editor, AI Chat, Agents, Terminal, Files, GitHub, History, and Settings. Sections without functionality are marked as pending; no sample repository, terminal, AI response, or agent activity is simulated. Theme switching works for the current app session.
 
 The Android UI is Compose-based; stateful app settings are held by a `ViewModel` and rendered by composables. Navigation and screens are contained in the single `:app` module.
 
-`.github/workflows/android.yml` runs on pushes/PRs touching Android files and can be started manually from **Actions → Android validation → Run workflow**. It uses Temurin JDK 17, Gradle 8.13, Android SDK 36/build-tools 36.0.0, and runs `gradle :app:testDebugUnitTest :app:assembleDebug` from `android/`. A successful workflow run is required before claiming the app compiles.
+`.github/workflows/android.yml` runs on pushes/PRs touching Android files and can be started manually from **Actions → Android validation → Run workflow**. It uses Temurin JDK 17, the checked-in Gradle 8.13 Wrapper, Android SDK 36/build-tools 36.0.0, runs `./gradlew :app:testDebugUnitTest :app:assembleDebug` from `android/`, and saves test XML reports when available.
+
+After a successful run, open the run's **Artifacts** section and download `devharness-debug-apk`; unzip it to retrieve `app-debug.apk`. The `android-test-results` artifact contains XML reports when tests produced them. Artifacts expire after 7 days. These are CI test artifacts, not a release.
 
 ## Backend
 
