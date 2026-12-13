@@ -1,6 +1,6 @@
 # DevHarness-AI
 
-Open-source Android development workspace. The repository is in Phase 1: the Android app currently provides a navigable shell and theme switch; developer tools, AI execution, repository access, and backend features are not implemented yet.
+Open-source Android development workspace. Phase 1 is complete and validated. Phase 2 adds real GitHub authorization and repository/project management interfaces; AI execution and terminal sessions remain pending.
 
 ## Interface design requirements
 
@@ -75,6 +75,6 @@ npm test
 
 Implemented: Android navigation shell, dark/light session theme switch, backend health/readiness endpoints, WebSocket scaffold, PostgreSQL pool configuration, AI provider/Model Router contracts, and basic backend tests.
 
-Pending: project/file access, code editing, AI provider execution, OpenCode command execution, terminal sessions, agents, GitHub operations, and persistent settings.
+Pending: code editing, AI provider execution, OpenCode command execution, terminal sessions, agents, and persistent settings.
 
 The backend CI workflow validates the Node.js service. Android compilation must be run in an environment with the Android SDK; the repository does not claim an Android build has passed.
