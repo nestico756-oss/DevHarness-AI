@@ -55,7 +55,7 @@ The `.env.example` callback ends in `.invalid` intentionally and will be rejecte
 
 The browser flow validates a PKCE S256 challenge, creates one-time CSRF `state`, exchanges the callback code, and redirects a short-lived single-use code to Android's `devharness://oauth/callback` deep link. Android exchanges that code with its in-memory PKCE verifier; the deep link does not carry the GitHub access token or backend session. Backend sessions and GitHub credentials stay in backend memory and expire. Logout removes the local session and revokes the GitHub token. The GitHub callback must reach the same running backend instance that initiated authorization.
 
-For Android, configure the HTTPS backend origin at build time with Gradle property `devharnessBackendUrl`; it is required, accepts only an HTTPS origin, and has no cleartext fallback. Do not set `backend.example.invalid` for a production build. Supplying the real URL does not verify OAuth; an authorized GitHub App and reachable deployment are still required.
+For Android, configure the HTTPS backend origin at build time with Gradle property `devharnessBackendUrl` or environment variable `DEVHARNESS_BACKEND_URL`. It accepts only an HTTPS origin and has no cleartext fallback. If unset, the app builds but displays a configuration error and does not launch OAuth. Supplying a real URL does not verify OAuth; an authorized GitHub App and reachable deployment are still required.
 
 ## Implemented API
 

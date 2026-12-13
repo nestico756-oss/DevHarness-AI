@@ -32,23 +32,27 @@ Prioritize the interface in this order:
 
 The Android app is configured for compile/target SDK 36, min SDK 26, Kotlin 2.2.21, Android Gradle Plugin 8.13.2, and Gradle 8.13. Gradle Wrapper is included and verifies the Gradle distribution SHA-256; CI also runs Gradle's official Wrapper JAR validation action. It uses JDK 17 for its supported build toolchain.
 
-Open `android/` in Android Studio or build it with JDK 17 and Android SDK platform/build tools 36. Configure the HTTPS backend origin with a Gradle property:
+Open `android/` in Android Studio or build it with JDK 17 and Android SDK platform/build tools 36. Configure the HTTPS backend origin with a Gradle property or environment variable:
 
 ```sh
 cd android
-./gradlew -PdevharnessBackendUrl=https://your-backend.example :app:testDebugUnitTest :app:assembleDebug
+./gradlew :app:testDebugUnitTest :app:assembleDebug
 ```
 
-The HTTPS backend URL is required at build time; there is no insecure HTTP fallback. Use
-the real backend origin for a usable APK. CI uses the reserved `.invalid` domain only to
-compile and test without connecting to a service; its APK artifact is not preconfigured
-for GitHub access.
+Set `devharnessBackendUrl` or `DEVHARNESS_BACKEND_URL` to the real deployed HTTPS origin
+when building an APK that should connect to GitHub. It must have no path, credentials,
+query, or fragment. If unset, the app still builds, but GitHub authorization reports that
+the backend is not configured and does not open a browser. There is no insecure HTTP
+fallback. CI builds without a backend URL and does not embed a fictitious destination in
+its APK artifact.
 
 The initial navigation includes Home, Projects, Editor, AI Chat, Agents, Terminal, Files, GitHub, History, and Settings. GitHub screens connect to the configured backend; no connection or repository is shown as successful until the backend returns real data. GitHub bearer sessions remain in memory on Android and require reconnection after app process termination. Sections without functionality remain marked pending; no sample repository, terminal, AI response, or agent activity is simulated. Theme switching works for the current app session.
 
+Repository and project search use the existing authenticated list endpoints and filter the returned real data on Android; the current backend does not expose separate text-search endpoints.
+
 The Android UI is Compose-based; stateful app settings are held by a `ViewModel` and rendered by composables. Navigation and screens are contained in the single `:app` module.
 
-`.github/workflows/android.yml` runs on pushes/PRs touching Android files and can be started manually from **Actions → Android validation → Run workflow**. It uses Temurin JDK 17, the checked-in Gradle 8.13 Wrapper, Android SDK 36/build-tools 36.0.0, runs `./gradlew -PdevharnessBackendUrl=https://backend.example.invalid :app:testDebugUnitTest :app:assembleDebug` from `android/`, and saves test XML reports when available.
+`.github/workflows/android.yml` runs on pushes/PRs touching Android files and can be started manually from **Actions → Android validation → Run workflow**. It uses Temurin JDK 17, the checked-in Gradle 8.13 Wrapper, Android SDK 36/build-tools 36.0.0, runs `./gradlew :app:testDebugUnitTest :app:assembleDebug` from `android/`, and saves test XML reports when available.
 
 After a successful run, open the run's **Artifacts** section and download `devharness-debug-apk`; unzip it to retrieve `app-debug.apk`. The `android-test-results` artifact contains XML reports when tests produced them. Artifacts expire after 7 days. These are CI test artifacts, not a release.
 

@@ -11,6 +11,8 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CircularProgressIndicator
@@ -26,6 +28,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.text.input.ImeAction
 import ai.devharness.app.github.GithubRepository
 import ai.devharness.app.github.GithubSessionStore
 import ai.devharness.app.github.GithubViewModel
@@ -54,10 +57,9 @@ fun GithubScreen(
         item {
             if (account == null) {
                 Button(onClick = {
+                    val authorizationUrl = viewModel.authorizationUrl() ?: return@Button
                     try {
-                        context.startActivity(
-                            Intent(Intent.ACTION_VIEW, android.net.Uri.parse(viewModel.authorizationUrl())),
-                        )
+                        context.startActivity(Intent(Intent.ACTION_VIEW, android.net.Uri.parse(authorizationUrl)))
                     } catch (_: Exception) {
                         GithubSessionStore.clearPendingCodeVerifier()
                         viewModel.setError("No se pudo abrir el navegador de autorización")
@@ -81,17 +83,28 @@ fun GithubScreen(
                 value = query,
                 onValueChange = {
                     query = it
-                    viewModel.refreshRepositories(it)
                 },
                 label = { Text("Buscar repositorios") },
                 singleLine = true,
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                keyboardActions = KeyboardActions(onSearch = { viewModel.searchRepositories(query) }),
             )
         }
         if (account != null) {
             item {
-                Button(onClick = { viewModel.refreshRepositories(query) }) {
-                    Text("Actualizar repositorios")
+                Button(onClick = {
+                    if (query.isBlank()) viewModel.refreshRepositories()
+                    else viewModel.searchRepositories(query)
+                }) {
+                    Text(if (query.isBlank()) "Actualizar repositorios" else "Buscar repositorios")
                 }
+            }
+        } else {
+            item {
+                Text(
+                    "Conecta GitHub para consultar tus repositorios.",
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
             }
         }
         if (loading) item { CircularProgressIndicator() }
@@ -101,10 +114,14 @@ fun GithubScreen(
         items(repositories) { repository ->
             RepositoryCard(repository, onCreate = { viewModel.createProject(repository) })
         }
-        if (account != null && !loading && repositories.isEmpty()) {
+        if (account != null && !loading && error == null && repositories.isEmpty()) {
             item {
                 Text(
-                    "No se encontraron repositorios accesibles.",
+                    if (query.isBlank()) {
+                        "No se encontraron repositorios accesibles."
+                    } else {
+                        "No hay repositorios que coincidan con «${query.trim()}»."
+                    },
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
@@ -143,6 +160,7 @@ fun ProjectsScreen(
     val projects by viewModel.projects.collectAsState()
     val loading by viewModel.projectsLoading.collectAsState()
     val error by viewModel.error.collectAsState()
+    var query by remember { mutableStateOf("") }
     LazyColumn(
         modifier = Modifier.fillMaxSize().padding(contentPadding),
         contentPadding = PaddingValues(16.dp),
@@ -150,8 +168,22 @@ fun ProjectsScreen(
     ) {
         item { Text("Proyectos", style = MaterialTheme.typography.headlineMedium) }
         item {
-            Button(onClick = viewModel::refreshProjects) {
-                Text("Actualizar proyectos")
+            OutlinedTextField(
+                modifier = Modifier.fillMaxWidth(),
+                value = query,
+                onValueChange = { query = it },
+                label = { Text("Buscar proyectos") },
+                singleLine = true,
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                keyboardActions = KeyboardActions(onSearch = { viewModel.searchProjects(query) }),
+            )
+        }
+        item {
+            Button(onClick = {
+                if (query.isBlank()) viewModel.refreshProjects()
+                else viewModel.searchProjects(query)
+            }) {
+                Text(if (query.isBlank()) "Actualizar proyectos" else "Buscar proyectos")
             }
         }
         if (loading) item { CircularProgressIndicator() }
@@ -162,10 +194,14 @@ fun ProjectsScreen(
                 onOpenFiles()
             })
         }
-        if (!loading && projects.isEmpty()) {
+        if (!loading && error == null && projects.isEmpty()) {
             item {
                 Text(
-                    "No hay proyectos locales registrados.",
+                    if (query.isBlank()) {
+                        "No hay proyectos locales registrados."
+                    } else {
+                        "No hay proyectos que coincidan con «${query.trim()}»."
+                    },
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }

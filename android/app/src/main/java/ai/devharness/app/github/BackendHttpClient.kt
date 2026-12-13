@@ -2,7 +2,10 @@ package ai.devharness.app.github
 
 import ai.devharness.app.BuildConfig
 import java.net.HttpURLConnection
+import java.net.URI
 import java.net.URL
+import java.net.URLEncoder
+import java.nio.charset.StandardCharsets
 
 class BackendHttpException(
     val status: Int,
@@ -10,28 +13,49 @@ class BackendHttpException(
     override val message: String,
 ) : IllegalStateException(message)
 
+class BackendConfigurationException(
+    override val message: String,
+) : IllegalStateException(message)
+
+interface GithubBackend {
+    fun get(path: String, token: String? = null): String
+    fun post(path: String, token: String? = null, body: String? = null): String
+    fun exchangeOAuthCode(code: String, codeVerifier: String): String
+    fun configurationError(): String?
+    fun authorizationStartUrl(codeChallenge: String): String
+}
+
 class BackendHttpClient(
     private val baseUrl: String = BuildConfig.BACKEND_URL,
-) {
-    init {
-        val url = URL(baseUrl)
-        require(
-            url.protocol == "https"
-                && url.host.isNotBlank()
-                && url.userInfo == null
-                && url.query == null
-                && url.ref == null
-                && (url.path.isBlank() || url.path == "/"),
-        ) { "Backend URL must use HTTPS and an origin-only URL" }
+) : GithubBackend {
+    override fun configurationError(): String? {
+        val candidate = baseUrl.trim()
+        if (candidate.isEmpty()) {
+            return "El backend de GitHub no está configurado. Define devharnessBackendUrl para esta compilación."
+        }
+        val url = runCatching { URI(candidate) }.getOrNull()
+        if (
+            url == null
+            || !url.scheme.equals("https", ignoreCase = true)
+            || url.host.isNullOrBlank()
+            || url.rawUserInfo != null
+            || url.rawQuery != null
+            || url.rawFragment != null
+            || (url.rawPath.isNotBlank() && url.rawPath != "/")
+            || (url.port != -1 && url.port !in 1..65535)
+        ) {
+            return "La URL del backend no es válida. Usa un origen HTTPS sin rutas ni credenciales."
+        }
+        return null
     }
 
-    fun get(path: String, token: String? = null): String =
+    override fun get(path: String, token: String?): String =
         request(path, "GET", token, null)
 
-    fun post(path: String, token: String? = null, body: String? = null): String =
+    override fun post(path: String, token: String?, body: String?): String =
         request(path, "POST", token, body)
 
-    fun exchangeOAuthCode(code: String, codeVerifier: String): String =
+    override fun exchangeOAuthCode(code: String, codeVerifier: String): String =
         post(
             "/api/v1/auth/github/exchange",
             body = org.json.JSONObject()
@@ -40,13 +64,20 @@ class BackendHttpClient(
                 .toString(),
         )
 
+    override fun authorizationStartUrl(codeChallenge: String): String {
+        val base = requireConfiguredBaseUrl()
+        val redirect = URLEncoder.encode("devharness://oauth/callback", StandardCharsets.UTF_8.name())
+        return "$base/api/v1/auth/github/start?redirect_uri=$redirect" +
+            "&code_challenge=$codeChallenge&code_challenge_method=S256"
+    }
+
     private fun request(
         path: String,
         method: String,
         token: String?,
         body: String?,
     ): String {
-        val normalizedBase = baseUrl.trimEnd('/')
+        val normalizedBase = requireConfiguredBaseUrl()
         val connection = URL(normalizedBase + path).openConnection() as HttpURLConnection
         connection.requestMethod = method
         connection.connectTimeout = 15_000
@@ -75,5 +106,11 @@ class BackendHttpClient(
             throw BackendHttpException(status, error, message)
         }
         return response
+    }
+
+    private fun requireConfiguredBaseUrl(): String {
+        val error = configurationError()
+        if (error != null) throw BackendConfigurationException(error)
+        return baseUrl.trim().trimEnd('/')
     }
 }

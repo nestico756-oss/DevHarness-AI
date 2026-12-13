@@ -1,22 +1,38 @@
 package ai.devharness.app.github
 
-import android.app.Application
-import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
-import ai.devharness.app.BuildConfig
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.security.MessageDigest
 import java.security.SecureRandom
-import android.util.Base64
+import java.util.Base64
 import org.json.JSONObject
 import java.net.URLEncoder
 
-class GithubViewModel(application: Application) : AndroidViewModel(application) {
-    private val httpClient = BackendHttpClient(BuildConfig.BACKEND_URL)
+class GithubViewModel(
+    private val httpClient: GithubBackend = BackendHttpClient(),
+    private val injectedScope: CoroutineScope? = null,
+    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    observeSession: Boolean = true,
+) : ViewModel() {
+    private val scope: CoroutineScope
+        get() = injectedScope ?: viewModelScope
+
+    private var allRepositories = emptyList<GithubRepository>()
+    private var allProjects = emptyList<Project>()
+    private var repositorySearchQuery = ""
+    private var projectSearchQuery = ""
+    private var repositoryRequestId = 0L
+    private var projectRequestId = 0L
+    private var repositoryJob: Job? = null
+    private var projectJob: Job? = null
 
     private val _account = MutableStateFlow<GithubAccount?>(null)
     val account = _account.asStateFlow()
@@ -58,40 +74,55 @@ class GithubViewModel(application: Application) : AndroidViewModel(application) 
         private set
 
     init {
-        viewModelScope.launch {
-            GithubSessionStore.session.collect { session ->
-                if (session != null) {
-                    refreshAccount()
-                    refreshRepositories()
-                    refreshProjects()
-                } else {
-                    _account.value = null
-                    _repositories.value = emptyList()
-                    _projects.value = emptyList()
+        if (observeSession) {
+            scope.launch {
+                GithubSessionStore.session.collect { session ->
+                    if (session != null) {
+                        refreshAccount()
+                        refreshRepositories()
+                        refreshProjects()
+                    } else {
+                        cancelRepositoryRequest()
+                        cancelProjectRequest()
+                        allRepositories = emptyList()
+                        allProjects = emptyList()
+                        _account.value = null
+                        _repositories.value = emptyList()
+                        _projects.value = emptyList()
+                    }
                 }
             }
-        }
-        viewModelScope.launch {
-            GithubSessionStore.error.collect { message ->
-                _error.value = message
+            scope.launch {
+                GithubSessionStore.error.collect { message ->
+                    _error.value = message
+                }
             }
         }
     }
 
-    fun authorizationUrl(): String {
+    fun authorizationUrl(): String? {
+        httpClient.configurationError()?.let { message ->
+            GithubSessionStore.clearPendingCodeVerifier()
+            _error.value = message
+            return null
+        }
+
         val random = ByteArray(32).also(SecureRandom()::nextBytes)
-        val verifier = Base64.encodeToString(
-            random,
-            Base64.URL_SAFE or Base64.NO_PADDING or Base64.NO_WRAP,
-        )
-        val challenge = Base64.encodeToString(
+        val encoder = Base64.getUrlEncoder().withoutPadding()
+        val verifier = encoder.encodeToString(random)
+        val challenge = encoder.encodeToString(
             MessageDigest.getInstance("SHA-256").digest(verifier.toByteArray(Charsets.US_ASCII)),
-            Base64.URL_SAFE or Base64.NO_PADDING or Base64.NO_WRAP,
         )
-        GithubSessionStore.pendingCodeVerifier = verifier
-        val redirect = URLEncoder.encode("devharness://oauth/callback", Charsets.UTF_8.name())
-        return "${BuildConfig.BACKEND_URL.trimEnd('/')}/api/v1/auth/github/start?redirect_uri=$redirect" +
-            "&code_challenge=$challenge&code_challenge_method=S256"
+        return try {
+            httpClient.authorizationStartUrl(challenge).also {
+                GithubSessionStore.pendingCodeVerifier = verifier
+                _error.value = null
+            }
+        } catch (exception: BackendConfigurationException) {
+            GithubSessionStore.clearPendingCodeVerifier()
+            _error.value = exception.message
+            null
+        }
     }
 
     fun clearError() {
@@ -104,9 +135,9 @@ class GithubViewModel(application: Application) : AndroidViewModel(application) 
 
     fun disconnect() {
         val token = GithubSessionStore.session.value?.token ?: return
-        viewModelScope.launch {
+        scope.launch {
             try {
-                withContext(Dispatchers.IO) {
+                withContext(ioDispatcher) {
                     httpClient.post("/api/v1/auth/github/logout", token)
                 }
             } catch (exception: Exception) {
@@ -119,10 +150,10 @@ class GithubViewModel(application: Application) : AndroidViewModel(application) 
 
     fun refreshAccount() {
         val token = GithubSessionStore.session.value?.token ?: return
-        viewModelScope.launch {
+        scope.launch {
             _loading.value = true
             try {
-                val result = withContext(Dispatchers.IO) {
+                val result = withContext(ioDispatcher) {
                     httpClient.get("/api/v1/github/account", token)
                 }
                 _account.value = GithubApiParser.parseAccount(result)
@@ -134,39 +165,67 @@ class GithubViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    fun refreshRepositories(query: String = "") {
+    fun refreshRepositories() {
+        loadRepositories()
+    }
+
+    fun searchRepositories(query: String) {
+        repositorySearchQuery = query.trim()
+        if (repositorySearchQuery.isEmpty()) {
+            cancelRepositoryRequest()
+            _error.value = null
+            _repositories.value = filterRepositories(allRepositories, repositorySearchQuery)
+            return
+        }
+        loadRepositories()
+    }
+
+    private fun loadRepositories() {
         val token = GithubSessionStore.session.value?.token ?: return
-        viewModelScope.launch {
+        val requestId = ++repositoryRequestId
+        repositoryJob?.cancel()
+        repositoryJob = scope.launch {
             _repositoriesLoading.value = true
+            _error.value = null
             try {
-                val result = withContext(Dispatchers.IO) {
+                val result = withContext(ioDispatcher) {
                     httpClient.get("/api/v1/github/repos?per_page=100", token)
                 }
-                val all = GithubApiParser.parseRepositories(result)
-                val needle = query.trim().lowercase()
-                _repositories.value = if (needle.isBlank()) all else all.filter {
-                    it.name.lowercase().contains(needle)
-                        || it.owner.lowercase().contains(needle)
-                        || it.description?.lowercase()?.contains(needle) == true
+                if (requestId == repositoryRequestId) {
+                    allRepositories = GithubApiParser.parseRepositories(result)
+                    _repositories.value = filterRepositories(allRepositories, repositorySearchQuery)
                 }
             } catch (exception: Exception) {
-                _error.value = describeError(exception)
+                if (requestId == repositoryRequestId) {
+                    _error.value = describeError(exception)
+                }
             } finally {
-                _repositoriesLoading.value = false
+                if (requestId == repositoryRequestId) {
+                    _repositoriesLoading.value = false
+                }
             }
+        }
+    }
+
+    private fun filterRepositories(repositories: List<GithubRepository>, query: String): List<GithubRepository> {
+        val needle = query.lowercase()
+        return if (needle.isBlank()) repositories else repositories.filter {
+            it.name.lowercase().contains(needle)
+                || it.owner.lowercase().contains(needle)
+                || it.description?.lowercase()?.contains(needle) == true
         }
     }
 
     fun createProject(repository: GithubRepository) {
         val token = GithubSessionStore.session.value?.token ?: return
-        viewModelScope.launch {
+        scope.launch {
             _projectsLoading.value = true
             try {
                 val body = JSONObject()
                     .put("owner", repository.owner)
                     .put("repository", repository.name)
                     .toString()
-                val result = withContext(Dispatchers.IO) {
+                val result = withContext(ioDispatcher) {
                     httpClient.post("/api/v1/projects", token, body)
                 }
                 val json = JSONObject(result)
@@ -181,19 +240,51 @@ class GithubViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun refreshProjects() {
+        loadProjects()
+    }
+
+    fun searchProjects(query: String) {
+        projectSearchQuery = query.trim()
+        if (projectSearchQuery.isEmpty()) {
+            cancelProjectRequest()
+            _error.value = null
+            _projects.value = filterProjects(allProjects, projectSearchQuery)
+            return
+        }
+        loadProjects()
+    }
+
+    private fun loadProjects() {
         val token = GithubSessionStore.session.value?.token ?: return
-        viewModelScope.launch {
+        val requestId = ++projectRequestId
+        projectJob?.cancel()
+        projectJob = scope.launch {
             _projectsLoading.value = true
+            _error.value = null
             try {
-                val result = withContext(Dispatchers.IO) {
+                val result = withContext(ioDispatcher) {
                     httpClient.get("/api/v1/projects", token)
                 }
-                _projects.value = GithubApiParser.parseProjects(result)
+                if (requestId == projectRequestId) {
+                    allProjects = GithubApiParser.parseProjects(result)
+                    _projects.value = filterProjects(allProjects, projectSearchQuery)
+                }
             } catch (exception: Exception) {
-                _error.value = describeError(exception)
+                if (requestId == projectRequestId) {
+                    _error.value = describeError(exception)
+                }
             } finally {
-                _projectsLoading.value = false
+                if (requestId == projectRequestId) {
+                    _projectsLoading.value = false
+                }
             }
+        }
+    }
+
+    private fun filterProjects(projects: List<Project>, query: String): List<Project> {
+        val needle = query.lowercase()
+        return if (needle.isBlank()) projects else projects.filter {
+            it.owner.lowercase().contains(needle) || it.repository.lowercase().contains(needle)
         }
     }
 
@@ -204,10 +295,10 @@ class GithubViewModel(application: Application) : AndroidViewModel(application) 
 
     fun refreshFiles(projectId: String, directory: String = ".") {
         val token = GithubSessionStore.session.value?.token ?: return
-        viewModelScope.launch {
+        scope.launch {
             try {
                 val encoded = URLEncoder.encode(directory, Charsets.UTF_8.name())
-                val result = withContext(Dispatchers.IO) {
+                val result = withContext(ioDispatcher) {
                     httpClient.get("/api/v1/projects/$projectId/files/tree?path=$encoded", token)
                 }
                 _files.value = GithubApiParser.parseFiles(result)
@@ -219,10 +310,10 @@ class GithubViewModel(application: Application) : AndroidViewModel(application) 
 
     fun openFile(projectId: String, path: String) {
         val token = GithubSessionStore.session.value?.token ?: return
-        viewModelScope.launch {
+        scope.launch {
             try {
                 val encoded = URLEncoder.encode(path, Charsets.UTF_8.name())
-                val result = withContext(Dispatchers.IO) {
+                val result = withContext(ioDispatcher) {
                     httpClient.get("/api/v1/projects/$projectId/files/content?path=$encoded", token)
                 }
                 val json = JSONObject(result)
@@ -239,14 +330,14 @@ class GithubViewModel(application: Application) : AndroidViewModel(application) 
 
     fun refreshGit(projectId: String) {
         val token = GithubSessionStore.session.value?.token ?: return
-        viewModelScope.launch {
+        scope.launch {
             try {
-                val branchesResult = withContext(Dispatchers.IO) {
+                val branchesResult = withContext(ioDispatcher) {
                     httpClient.get("/api/v1/projects/$projectId/git/branches", token)
                 }
                 _branches.value = GithubApiParser.parseBranches(branchesResult).second
 
-                val commitsResult = withContext(Dispatchers.IO) {
+                val commitsResult = withContext(ioDispatcher) {
                     httpClient.get("/api/v1/projects/$projectId/git/commits?limit=30", token)
                 }
                 _commits.value = GithubApiParser.parseCommits(commitsResult)
@@ -258,11 +349,11 @@ class GithubViewModel(application: Application) : AndroidViewModel(application) 
 
     fun loadDiff(projectId: String, base: String, head: String) {
         val token = GithubSessionStore.session.value?.token ?: return
-        viewModelScope.launch {
+        scope.launch {
             try {
                 val encodedBase = URLEncoder.encode(base, Charsets.UTF_8.name())
                 val encodedHead = URLEncoder.encode(head, Charsets.UTF_8.name())
-                val result = withContext(Dispatchers.IO) {
+                val result = withContext(ioDispatcher) {
                     httpClient.get(
                         "/api/v1/projects/$projectId/git/diff?base=$encodedBase&head=$encodedHead",
                         token,
@@ -273,6 +364,20 @@ class GithubViewModel(application: Application) : AndroidViewModel(application) 
                 _error.value = describeError(exception)
             }
         }
+    }
+
+    private fun cancelRepositoryRequest() {
+        repositoryRequestId++
+        repositoryJob?.cancel()
+        repositoryJob = null
+        _repositoriesLoading.value = false
+    }
+
+    private fun cancelProjectRequest() {
+        projectRequestId++
+        projectJob?.cancel()
+        projectJob = null
+        _projectsLoading.value = false
     }
 
     private fun describeError(exception: Exception): String {

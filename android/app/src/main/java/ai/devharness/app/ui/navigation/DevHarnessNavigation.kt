@@ -12,8 +12,8 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
-import androidx.navigation.NavDestination.Companion.hierarchy
 import androidx.navigation.NavGraph.Companion.findStartDestination
+import androidx.navigation.NavHostController
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
@@ -25,7 +25,23 @@ import ai.devharness.app.ui.screens.MoreScreen
 import ai.devharness.app.ui.screens.SettingsScreen
 import ai.devharness.app.github.GithubViewModel
 
-private const val MORE_ROUTE = "more"
+internal const val MORE_ROUTE = "more"
+
+private val bottomDestinations = listOf(
+    AppDestination.HOME,
+    AppDestination.PROJECTS,
+    AppDestination.EDITOR,
+)
+
+internal fun isBottomNavigationSelected(currentRoute: String?, destination: AppDestination): Boolean =
+    currentRoute == destination.route
+
+internal fun isMoreNavigationSelected(currentRoute: String?): Boolean =
+    currentRoute == MORE_ROUTE
+        || AppDestination.entries.any { it.route == currentRoute && it !in bottomDestinations }
+
+internal fun shouldNavigate(currentRoute: String?, targetRoute: String): Boolean =
+    currentRoute != targetRoute
 
 @Composable
 fun DevHarnessNavigation(
@@ -36,29 +52,16 @@ fun DevHarnessNavigation(
     val githubViewModel: GithubViewModel = viewModel()
     val backStackEntry by navController.currentBackStackEntryAsState()
     val currentDestination = backStackEntry?.destination
-    val bottomDestinations = listOf(
-        AppDestination.HOME,
-        AppDestination.PROJECTS,
-        AppDestination.EDITOR,
-    )
+    val currentRoute = currentDestination?.route
 
     Scaffold(
         bottomBar = {
             NavigationBar {
                 bottomDestinations.forEach { destination ->
-                    val selected = currentDestination?.hierarchy?.any {
-                        it.route == destination.route
-                    } == true
                     NavigationBarItem(
-                        selected = selected,
+                        selected = isBottomNavigationSelected(currentRoute, destination),
                         onClick = {
-                            navController.navigate(destination.route) {
-                                popUpTo(navController.graph.findStartDestination().id) {
-                                    saveState = true
-                                }
-                                launchSingleTop = true
-                                restoreState = true
-                            }
+                            navController.navigateTopLevel(destination.route)
                         },
                         icon = {
                             Icon(
@@ -74,15 +77,9 @@ fun DevHarnessNavigation(
                     )
                 }
                 NavigationBarItem(
-                    selected = currentDestination?.hierarchy?.any { it.route == MORE_ROUTE } == true
-                        || AppDestination.entries.any { destination ->
-                            destination.route == currentDestination?.route &&
-                                destination !in bottomDestinations
-                        },
+                    selected = isMoreNavigationSelected(currentRoute),
                     onClick = {
-                        navController.navigate(MORE_ROUTE) {
-                            launchSingleTop = true
-                        }
+                        navController.navigateTopLevel(MORE_ROUTE)
                     },
                     icon = {
                         Icon(
@@ -102,15 +99,15 @@ fun DevHarnessNavigation(
             composable(AppDestination.HOME.route) {
                 HomeScreen(
                     contentPadding = contentPadding,
-                    onOpenProjects = { navController.navigate(AppDestination.PROJECTS.route) },
-                    onOpenEditor = { navController.navigate(AppDestination.EDITOR.route) },
-                    onOpenMore = { navController.navigate(MORE_ROUTE) },
+                    onOpenProjects = { navController.navigateTopLevel(AppDestination.PROJECTS.route) },
+                    onOpenEditor = { navController.navigateTopLevel(AppDestination.EDITOR.route) },
+                    onOpenMore = { navController.navigateTopLevel(MORE_ROUTE) },
                 )
             }
             composable(MORE_ROUTE) {
                 MoreScreen(
                     contentPadding = contentPadding,
-                    onOpen = { navController.navigate(it.route) },
+                    onOpen = { navController.navigateFromMore(it.route) },
                 )
             }
             AppDestination.entries
@@ -128,11 +125,43 @@ fun DevHarnessNavigation(
                                 destination = destination,
                                 contentPadding = contentPadding,
                                 githubViewModel = githubViewModel,
-                                onOpenFiles = { navController.navigate(AppDestination.FILES.route) },
+                                onOpenFiles = {
+                                    navController.navigateChild(
+                                        AppDestination.FILES.route,
+                                        AppDestination.PROJECTS.route,
+                                    )
+                                },
                             )
                         }
                     }
                 }
         }
+    }
+}
+
+private fun NavHostController.navigateTopLevel(route: String) {
+    if (!shouldNavigate(currentDestination?.route, route)) return
+    navigate(route) {
+        popUpTo(graph.findStartDestination().id) {
+            saveState = true
+        }
+        launchSingleTop = true
+        restoreState = true
+    }
+}
+
+private fun NavHostController.navigateFromMore(route: String) {
+    if (!shouldNavigate(currentDestination?.route, route)) return
+    navigate(route) {
+        popUpTo(MORE_ROUTE)
+        launchSingleTop = true
+    }
+}
+
+private fun NavHostController.navigateChild(route: String, parentRoute: String) {
+    if (!shouldNavigate(currentDestination?.route, route)) return
+    navigate(route) {
+        popUpTo(parentRoute)
+        launchSingleTop = true
     }
 }

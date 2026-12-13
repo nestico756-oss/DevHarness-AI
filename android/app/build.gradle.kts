@@ -7,19 +7,26 @@ plugins {
 }
 
 val configuredBackendUrl = providers.gradleProperty("devharnessBackendUrl")
+    .orElse(providers.environmentVariable("DEVHARNESS_BACKEND_URL"))
     .orNull
     ?.trim()
     .orEmpty()
-val parsedBackendUrl = runCatching { URI(configuredBackendUrl) }.getOrNull()
+val parsedBackendUrl = configuredBackendUrl
+    .takeIf(String::isNotEmpty)
+    ?.let { runCatching { URI(it) }.getOrNull() }
 require(
-    parsedBackendUrl != null
-        && parsedBackendUrl.scheme == "https"
-        && parsedBackendUrl.host != null
-        && parsedBackendUrl.rawUserInfo == null
-        && parsedBackendUrl.rawQuery == null
-        && parsedBackendUrl.rawFragment == null
-        && parsedBackendUrl.rawPath.orEmpty() in setOf("", "/"),
-) { "Set -PdevharnessBackendUrl to the deployed HTTPS backend origin" }
+    configuredBackendUrl.isEmpty()
+        || (
+            parsedBackendUrl != null
+                && parsedBackendUrl.scheme == "https"
+                && parsedBackendUrl.host != null
+                && parsedBackendUrl.rawUserInfo == null
+                && parsedBackendUrl.rawQuery == null
+                && parsedBackendUrl.rawFragment == null
+                && parsedBackendUrl.rawPath.orEmpty() in setOf("", "/")
+                && (parsedBackendUrl.port == -1 || parsedBackendUrl.port in 1..65535)
+        ),
+) { "Set devharnessBackendUrl to a valid HTTPS backend origin, or leave it unset until deployment" }
 val escapedBackendUrl = configuredBackendUrl
     .replace("\\", "\\\\")
     .replace("\"", "\\\"")
