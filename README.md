@@ -1,15 +1,15 @@
 # DevHarness-AI
-Open-source AI development platform for Android with OpenCode, multi-agent orchestration, Linux terminal and GitHub integration.
+
+Open-source Android development workspace. The repository is in Phase 1: the Android app currently provides a navigable shell and theme switch; developer tools, AI execution, repository access, and backend features are not implemented yet.
 
 ## Interface design requirements
 
-DevHarness AI uses a professional, functional, minimalist interface for developer workflows, drawing on established IDEs such as Visual Studio Code and Android Studio. Functionality, stability, readability, and performance take priority over visual effects, with particular attention to performance on Android phones.
+Use a professional, functional, minimalist interface inspired by established IDEs. Functionality, stability, readability, and performance take priority, especially on Android phones.
 
-- Use a professional dark theme by default and provide an optional light theme.
-- Keep navigation straightforward, panels useful, typography legible, and icons recognizable.
-- Preserve workspace for repositories, files, code, terminals, and agents with a clean, organized layout.
+- Use a professional dark theme by default and provide a working optional light theme.
+- Keep navigation straightforward, typography legible, and workspace focused on repositories, files, code, terminals, and agents.
 - Keep animations minimal and transitions fast.
-- Do not use Liquid Glass or reintroduce it in any future phase. Do not use glass effects, decorative transparency, reflections, excessive shadows, unnecessary animation, or other visual elements that reduce workspace.
+- Do not use Liquid Glass or reintroduce it in any future phase. Do not use glass effects, decorative transparency, reflections, excessive shadows, unnecessary animation, or visual elements that reduce workspace.
 
 Prioritize the interface in this order:
 
@@ -21,3 +21,59 @@ Prioritize the interface in this order:
 6. GitHub integration
 7. Build and tests
 8. Operation history
+
+## Repository layout
+
+- `android/`: Kotlin, Jetpack Compose, Material 3 Android application, single module.
+- `backend/`: independent Node.js/TypeScript API, WebSocket transport, PostgreSQL connection configuration, and AI provider contracts.
+- `.github/workflows/`: Android and backend validation workflows.
+
+## Android app
+
+The Android app is configured for compile/target SDK 36, min SDK 26, Kotlin 2.2.21, Android Gradle Plugin 8.13.2, and Gradle 8.13. It uses JDK 17 for its supported build toolchain.
+
+Open `android/` in Android Studio or build it where Gradle 8.13 and Android SDK platform/build tools 36 are installed:
+
+```sh
+cd android
+gradle :app:assembleDebug
+gradle :app:testDebugUnitTest
+```
+
+The project has no Gradle wrapper yet. The initial navigation includes Home, Projects, Editor, AI Chat, Agents, Terminal, Files, GitHub, History, and Settings. Sections without functionality are marked as pending; no sample repository, terminal, AI response, or agent activity is simulated. Theme switching works for the current app session.
+
+The Android UI is Compose-based; stateful app settings are held by a `ViewModel` and rendered by composables. Navigation and screens are contained in the single `:app` module.
+
+`.github/workflows/android.yml` runs on pushes/PRs touching Android files and can be started manually from **Actions → Android validation → Run workflow**. It uses Temurin JDK 17, Gradle 8.13, Android SDK 36/build-tools 36.0.0, and runs `gradle :app:testDebugUnitTest :app:assembleDebug` from `android/`. A successful workflow run is required before claiming the app compiles.
+
+## Backend
+
+Requires Node.js 22.14.0 or newer in the 22.x line and PostgreSQL supplied separately. No database or service is deployed by this repository.
+
+```sh
+cd backend
+npm ci
+cp .env.example .env
+# Set DATABASE_URL to a PostgreSQL database you control.
+npm run dev
+```
+
+The server binds to `127.0.0.1` by default. `GET /health` is a liveness check; `GET /ready` checks PostgreSQL connectivity. The `/ws` WebSocket endpoint currently accepts the transport handshake and then closes with an explicit “not implemented” status. Do not expose this scaffold publicly.
+
+AI provider and Model Router interfaces are defined under `backend/src/ai`. The OpenCode adapter reports itself unavailable and does not execute commands.
+
+Run backend checks with:
+
+```sh
+cd backend
+npm ci
+npm test
+```
+
+## Current implementation status
+
+Implemented: Android navigation shell, dark/light session theme switch, backend health/readiness endpoints, WebSocket scaffold, PostgreSQL pool configuration, AI provider/Model Router contracts, and basic backend tests.
+
+Pending: project/file access, code editing, AI provider execution, OpenCode command execution, terminal sessions, agents, GitHub operations, and persistent settings.
+
+The backend CI workflow validates the Node.js service. Android compilation must be run in an environment with the Android SDK; the repository does not claim an Android build has passed.
